@@ -1206,7 +1206,7 @@ Ne_center_1=1117.1, Ne_center_2=1147, Ne_prom_1=100, Ne_prom_2=200,
 Ne=None, filename=None, path=None, prefix=True,
 plot_figure=True, loop=True,
  save_clipboard=False,
-    close_figure=False, const_params=True, minimise='least_squares'):
+    close_figure=False, save_figure=True, const_params=True, minimise='least_squares'):
 
 
 
@@ -1244,6 +1244,10 @@ plot_figure=True, loop=True,
     
     close_figure: bool
         Closes figure if True (useful in some editors)
+
+    save_figure: bool
+        If True (default), saves the figure to path/Ne_fit_images when plot_figure is True.
+        Set False to only display it (e.g. in the web app).
         
     const_params: bool 
         If true, means amplitude and peak sigma have to be closer to the guessed parameters (e.g. used after initial fit).  
@@ -1540,15 +1544,16 @@ plot_figure=True, loop=True,
         fig.tight_layout()
 
         # Save figure
-        path3=path+'/'+'Ne_fit_images'
-        if os.path.exists(path3):
-            out='path exists'
-        else:
-            os.makedirs(path+'/'+ 'Ne_fit_images', exist_ok=False)
+        if save_figure is True:
+            path3=path+'/'+'Ne_fit_images'
+            if os.path.exists(path3):
+                out='path exists'
+            else:
+                os.makedirs(path+'/'+ 'Ne_fit_images', exist_ok=False)
 
-        figure_str=path+'/'+ 'Ne_fit_images'+ '/'+ filename+str('_Ne_Line_Fit')+str('.png')
+            figure_str=path+'/'+ 'Ne_fit_images'+ '/'+ filename+str('_Ne_Line_Fit')+str('.png')
 
-        fig.savefig(figure_str, dpi=200)
+            fig.savefig(figure_str, dpi=100)
         if close_figure is True:
             plt.close(fig)
 

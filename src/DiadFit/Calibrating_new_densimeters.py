@@ -68,7 +68,7 @@ def fit_densimeter(x_data, y_data, x_err, y_err, maxit=10000, method='least_squa
         calibration points. The returned dictionary can be passed directly to
         ``save_model`` and subsequently used by ``calculate_density_generic``.
     """
-def fit_densimeter(x_data, y_data, x_err, y_err, maxit=10000, method='least_squares'):
+
 
     # --- clean & flatten ---
     x = np.asarray(x_data, dtype=np.float64).ravel()
@@ -345,9 +345,7 @@ def calculate_density_generic(*, df_combo=None, corrected_split=None, split_err=
             else:
                 Split_err, pk_err = propagate_error_split_neon_peakfit(df_fits=df_combo_c, Ne_err=Ne_err, pref_Ne=pref_Ne)
                 df_combo_c['Corrected_Splitting_σ'] = Split_err
-                df_combo_c['Corrected_Splitting_σ_Ne'] = (
-                    (Ne_err+pref_Ne)*df_combo_c['Splitting'] - (Ne_err-pref_Ne)*df_combo_c['Splitting']
-                ) / 2
+                df_combo_c['Corrected_Splitting_σ_Ne'] = df_combo_c['Corrected_Splitting_σ_Ne'] = Ne_err * df_combo_c['Splitting']
                 df_combo_c['Corrected_Splitting_σ_peak_fit'] = pk_err
 
             Split = df_combo_c['Splitting'] * pref_Ne

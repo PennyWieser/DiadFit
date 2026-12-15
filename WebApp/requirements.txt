@@ -1,0 +1,4 @@
+DiadFit==1.1.2
+streamlit>=1.64
+altair
+openpyxl

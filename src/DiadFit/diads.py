@@ -1076,15 +1076,15 @@ def plot_diad_groups(*, x_cord,  Weak_np=None, Medium_np=None, Strong_np=None, y
 
 
     #
-    if len(Weak_np)>0:
+    if Weak_np is not None and len(Weak_np)>0:
         Num_Weak=np.shape(Weak_np)[1]
     else:
         Num_Weak=0
-    if len(Medium_np)>0:
+    if Medium_np is not None and len(Medium_np)>0:
         Num_Medium=np.shape(Medium_np)[1]
     else:
         Num_Medium=0
-    if len(Strong_np)>0:
+    if Strong_np is not None and len(Strong_np)>0:
         Num_Strong=np.shape(Strong_np)[1]
     else:
         Num_Strong=0
@@ -1484,8 +1484,8 @@ class diad1_fit_config:
         y_range_baseline (float): Y-axis range for baseline display. Default 100.
             Shows a y axis scale that is 100 y units above the minimum baseline value, and 100 units above the maximum value
 
-        dpi (float): Default 200
-            Figure resolution in dots per inch. Default 200.
+        dpi (float): Default 100
+            Figure resolution in dots per inch. Default 100.
 
         x_range_residual (float):  Default 20.
             Shows x values +-20 either side of the diad peak position in the residual plot.
@@ -1533,7 +1533,7 @@ class diad1_fit_config:
     #Do you want to save the figure?
 
 
-    dpi: float = 200
+    dpi: float = 100
     x_range_residual: float=20
 
     # Do you want to return other parameters?
@@ -1619,8 +1619,8 @@ class diad2_fit_config:
         y_range_baseline (float): Y-axis range for baseline display. Default 100.
             Shows a y axis scale that is 100 y units above the minimum baseline value, and 100 units above the maximum value
 
-        dpi (float): Default 200
-            Figure resolution in dots per inch. Default 200.
+        dpi (float): Default 100
+            Figure resolution in dots per inch. Default 100.
 
         x_range_residual (float):  Default 20.
             Shows x values +-20 either side of the diad peak position in the residual plot.
@@ -1671,7 +1671,7 @@ class diad2_fit_config:
 
     #Do you want to save the figure?
     plot_figure: bool = True
-    dpi: float = 200
+    dpi: float = 100
     x_range_residual: float=20
 
     # Do you want to return other parameters?
