@@ -41,7 +41,44 @@ _crr.display = lambda *a, **k: None
 
 HERE = Path(__file__).resolve().parent
 EXAMPLE_1A = HERE.parent / "docs" / "Examples" / "Fitting_Fermi_Diads" / "Example1a_Gas_Cell_Calibration"
-FILETYPES = ["headless_txt", "Witec_ASCII", "headless_csv", "head_csv"]
+FILETYPES = ["headless_txt", "Renishaw_txt", "HORIBA_txt", "Witec_ASCII", "headless_csv", "head_csv"]
+FILETYPE_HELP = ("headless_txt: two tab-separated columns, no header (WITEC export). "
+                 "Renishaw_txt: WiRE export with a '#Wave  #Intensity' header. "
+                 "HORIBA_txt: LabSpec export with '#Acq. time' header lines. "
+                 "headless_csv / head_csv: two comma-separated columns, without / with a header row. "
+                 "The type is detected from the files when you load them.")
+
+
+def detect_filetype(path):
+    """Guess DiadFit's filetype for one spectrum file from its first lines (None if unsure)."""
+    try:
+        with open(path, encoding="latin-1") as fh:
+            lines = [ln for ln in (fh.readline() for _ in range(6)) if ln.strip()]
+    except OSError:
+        return None
+    if not lines:
+        return None
+    first = lines[0].strip()
+
+    def numeric(line, sep):
+        parts = [p for p in line.strip().split(sep) if p.strip()]
+        try:
+            return len(parts) >= 2 and all(np.isfinite(float(p)) for p in parts[:2])
+        except ValueError:
+            return False
+
+    if first.startswith("#Acq. time"):
+        return "HORIBA_txt"
+    if first.startswith("#Wave") or (first.startswith("#") and "\t" in lines[0]):
+        return "Renishaw_txt"
+    if first.startswith("//Exported") or first.startswith("[Header]"):
+        return "Witec_ASCII"
+    if "\t" in lines[0]:
+        return "headless_txt" if numeric(lines[0], "\t") else None
+    if "," in lines[0]:
+        return "headless_csv" if numeric(lines[0], ",") else ("head_csv" if len(lines) > 1 and numeric(lines[1], ",")
+                                                              else None)
+    return None
 MAX_SPECTRA = 400  # per session, to stay within a free hosting tier's memory
 GROUPS = ("Weak", "Medium", "Strong")
 SEPARATORS = {"Space": " ", "Underscore (_)": "_", "Hyphen (-)": "-"}
@@ -542,7 +579,7 @@ def page_data():
     with st.expander("File settings", expanded=not src.startswith("Example")):
         c1, c2, c3 = st.columns(3)
         s["filetype"] = c1.selectbox("Spectra file type", FILETYPES, index=FILETYPES.index(s["filetype"]),
-                                     help="headless_txt: two columns, no header (WITEC export).")
+                                     help=FILETYPE_HELP)
         s["prefix"] = c2.checkbox("File names start with a number", value=s["prefix"],
                                   help="E.g. '06 Ne_line.txt', as in WITEC's numbered exports. The number is ignored "
                                        "when matching spectra to their metadata, so the numbers do not need to agree.")
@@ -604,6 +641,14 @@ def page_data():
                     return
 
 
+        # Detect the spectra file type from the files themselves (e.g. Renishaw exports have a header row)
+        if not src.startswith("Example"):
+            found = {detect_filetype(str(ws / "Spectra" / f)) for f in sorted(os.listdir(ws / "Spectra"))[:20]}
+            found.discard(None)
+            if len(found) == 1 and (ft := found.pop()) != s["filetype"]:
+                ss.ft_note = (f"These look like **{ft}** files, so the spectra file type was changed from "
+                              f"{s['filetype']} to {ft} (see File settings).")
+                s["filetype"] = ft
         ss.settings = s
         n_spec = len(raw_spectra())
         moved = [] if src.startswith("Example") else moved_to_meta
@@ -630,8 +675,11 @@ def page_data():
     if "files" in ss:
         files, metas = ss.files, {base_name(m) for m in meta_files()}
         no_meta = [f for f in files if base_name(f) not in metas]
-        st.success(f"Loaded {len(files)} spectra and {len(meta_files())} metadata files. Go to **{STEPS[1]}** in the sidebar.")
-        if no_meta:
+        if ss.get("ft_note"):
+            st.info(ss.ft_note)
+        st.success(f"Loaded {len(files)} spectra and {len(meta_files())} metadata files. Go to "
+                   + (f"**{QUICK}** in the sidebar." if ss.get("mode") == QUICK else f"**{STEPS[1]}** in the sidebar."))
+        if no_meta and ss.get("mode") != QUICK:  # quick peak fitting does not use metadata
             st.warning(f"{len(no_meta)} spectra have no metadata file with the same name, so they will have no "
                        f"acquisition time: {', '.join(no_meta[:10])}{' ...' if len(no_meta) > 10 else ''}")
         with st.expander("Files"):
@@ -917,6 +965,34 @@ def ne_fit_viewer(combo, keep):
 # %% ----------------------------------------------------------------
 # Step 2: classify diads
 
+# Cosmic-ray threshold. DiadFit's filter multiplies a pixel's fractional jumps above its two neighbours, so pure
+# noise of relative size r gives factors of about r². A ray must stand well clear of that.
+CRR_SIGMAS = 6
+CRR_MIN_FACTOR = 0.001  # Example 1a value; WITEC spectra (noise ~0.3% of counts) stay at this
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def relative_noise(path, files, filetype):
+    """Median pixel-to-pixel noise as a fraction of the counts (robust, so peaks and rays barely affect it)."""
+    rels = []
+    for f in files:
+        try:
+            y = np.asarray(pf.get_data(path=path, filename=f, filetype=filetype)[:, 1], float)
+        except Exception:
+            continue
+        y = y[np.isfinite(y)]
+        if len(y) < 20 or np.median(y) <= 0:
+            continue
+        d = np.diff(y)
+        sigma = 1.4826 * np.median(np.abs(d - np.median(d))) / np.sqrt(2)
+        rels.append(sigma / np.median(y))
+    return float(np.median(rels)) if rels else float("nan")
+
+
+def crr_threshold(rel):
+    return max(CRR_MIN_FACTOR, round((CRR_SIGMAS * rel) ** 2, 4)) if np.isfinite(rel) else CRR_MIN_FACTOR
+
+
 def page_classify():
     need("files", msg="Load your data first (**Data** in the sidebar).")
     s = settings()
@@ -945,12 +1021,26 @@ def page_classify():
         with st.expander("Cosmic ray filter"):
             use_crr = st.checkbox("Remove cosmic rays", value=True, key="d_crr",
                                   help="Cleaned copies (name_CRR_DiadFit) are fitted instead of spectra with rays.")
+            how = st.radio("Threshold", ["Automatic (from the noise)", "Manual"], horizontal=True, key="d_crr_how",
+                           help="The filter flags pixels that jump relative to their neighbours. Noisier spectra "
+                                "(relative to their counts) need a higher threshold, or noise is removed as rays.")
             c1, c2, c3 = st.columns(3)
-            crr_kw = dict(dynfact=c1.number_input("Intensity factor, pass 1", value=0.001, step=0.0005,
-                                                   format="%.4f", key="d_dyn1"),
-                          dynfact_2=c2.number_input("Intensity factor, pass 2", value=0.001, step=0.0005,
-                                                     format="%.4f", key="d_dyn2"),
-                          n=int(c3.number_input("Neighbouring pixels", value=1, step=1, key="d_n")))
+            if how.startswith("Automatic"):
+                rel = relative_noise(spectra_path(), tuple(diad_files[:20]), s["filetype"])
+                auto = crr_threshold(rel)
+                c1.metric("Pass 1 factor", f"{auto:.4f}")
+                c2.metric("Pass 2 factor", f"{auto:.4f}")
+                st.caption(f"Pixel-to-pixel noise is {100 * rel:.2f}% of the counts (median of up to 20 spectra), so "
+                           f"the threshold is ({CRR_SIGMAS}× noise)² = {auto:.4f}, and never below "
+                           f"{CRR_MIN_FACTOR} (the Example 1a value)." if np.isfinite(rel) else
+                           f"Could not measure the noise; using {auto:.4f}.")
+                crr_kw = dict(dynfact=auto, dynfact_2=auto)
+            else:
+                crr_kw = dict(dynfact=c1.number_input("Intensity factor, pass 1", value=0.001, step=0.0005,
+                                                       format="%.4f", key="d_dyn1"),
+                              dynfact_2=c2.number_input("Intensity factor, pass 2", value=0.001, step=0.0005,
+                                                         format="%.4f", key="d_dyn2"))
+            crr_kw["n"] = int(c3.number_input("Neighbouring pixels", value=1, step=1, key="d_n"))
             crr_ex = parse_ranges(st.text_input("Ranges to leave alone (cm⁻¹)", "1100-1200", key="d_crr_ex",
                                                 help="E.g. secondary peaks."))
 
@@ -1104,6 +1194,9 @@ D2_DEFAULTS = {
     "Medium": dict(fit_peaks=3, fit_gauss=True, N_poly=2, lower=(1310, 1350), upper=(1440, 1470), sigma=1.0, y_base=100),
     "Strong": dict(fit_peaks=3, fit_gauss=True, N_poly=2, lower=(1310, 1340), upper=(1440, 1470), sigma=1.0, y_base=1000),
 }
+# Quick peak fitting (Quick_Peak_fitting notebook): one set of settings for all spectra
+D1_DEFAULTS["Quick"] = dict(D1_DEFAULTS["Medium"])
+D2_DEFAULTS["Quick"] = dict(D2_DEFAULTS["Medium"])
 
 
 def diad_settings(g, which):
@@ -1219,9 +1312,23 @@ def page_fit():
     grp = ss.groups[g]
     fnames = list(grp["filename"])
 
+    fit_group_ui(g, grp, ss.fits, "final")
+
+    left_over = [x for x in GROUPS if counts[x] and x not in ss.fits]
+    if left_over:
+        st.info(f"Still to fit: {', '.join(left_over)}. Then go to **{STEP_COMBINE}** "
+                f"(or **{STEPS[4]}** first, for SO₂ or carbonate peaks).")
+    else:
+        st.success(f"All groups fitted. Next: **{STEP_COMBINE}**, or **{STEPS[4]}** for SO₂ or carbonate peaks.")
+
+
+def fit_group_ui(g, grp, store, final_key, word="group"):
+    """Settings, example fit, fit-all and review for one set of spectra. Fits go in store[g]; final_key is the
+    session-state result cleared when they change. word: "group" (step 3) or "all" (quick peak fitting)."""
+    fnames = list(grp["filename"])
     left, right = st.columns([1, 1.6], gap="large")
     with left:
-        st.subheader("Group settings")
+        st.subheader("Fit settings" if word == "all" else "Group settings")
         ex = parse_ranges(st.text_input("Exclude ranges (cm⁻¹)", "1308-1309", key=f"f_{g}_ex",
                                         help="Ignored when finding peaks, e.g. a spike or secondary peak."))
         id_cfg = pf.diad_id_config(exclude_range1=ex[0] if ex else None, exclude_range2=ex[1] if len(ex) > 1 else None)
@@ -1245,8 +1352,9 @@ def page_fit():
                     k = f"f_{g}_{which}_"
                     lo_w = (ss.get(k + "lower_lo", d["lower"][0]), ss.get(k + "lower_hi", d["lower"][1]))
                     up_w = (ss.get(k + "upper_lo", d["upper"][0]), ss.get(k + "upper_hi", d["upper"][1]))
-                    st.markdown(f"<small>Drag the group's background windows (shown on {fnames[0]}); they apply "
-                                "to all spectra in the group.</small>", unsafe_allow_html=True)
+                    st.markdown(f"<small>Drag the {'shared' if word == 'all' else 'group' + chr(39) + 's'} background "
+                                f"windows (shown on {fnames[0]}); they apply "
+                                f"to all {'' if word == 'all' else 'the group' + chr(39) + 's '}spectra.</small>", unsafe_allow_html=True)
                     window_picker(ex_xy, {f"Diad {which}: lower": (k + "lower", lo_w),
                                           f"Diad {which}: upper": (k + "upper", up_w)},
                                   f"grp_{g}_{which}", x_range=(lo_w[0] - 30, up_w[1] + 30), y_to_peak=True)
@@ -1262,9 +1370,9 @@ def page_fit():
 
     with right:
         st.subheader("1. Fit all spectra")
-        st.caption("Uses the group settings on the left (and any background windows you have tweaked for "
+        st.caption(f"Uses the {'' if word == 'all' else 'group '}settings on the left (and any background windows you have tweaked for "
                    "individual spectra). Run it again after changing the group settings.")
-        if st.button(f"Fit all {len(grp)} {g.lower()} spectra", type="primary"):
+        if st.button(f"Fit all {len(grp)} {'' if word == 'all' else g.lower() + ' '}spectra", type="primary"):
             bar = st.progress(0.0, text="Fitting...")
             rows, failed = [], []
             for j in range(len(grp)):
@@ -1278,15 +1386,15 @@ def page_fit():
                     failed.append(f"{f}: {type(e).__name__}: {e}")
                 bar.progress((j + 1) / len(grp), text=f"Fitting {f} ({j + 1}/{len(grp)})")
             bar.empty()
-            ss.fits[g] = pd.concat(rows).reset_index(drop=True) if rows else pd.DataFrame()
+            store[g] = pd.concat(rows).reset_index(drop=True) if rows else pd.DataFrame()
             ss[f"failed_{g}"] = failed
-            ss.pop("final", None)
-        if g not in ss.fits:
+            ss.pop(final_key, None)
+        if g not in store:
             st.info("Fit the group to see the results and step through the fits.")
 
         # Example: the first spectrum fitted with the current group settings, to tune them before fitting all
         row0 = grp.iloc[0]
-        st.markdown(f"**Example fit: {row0['filename']}** (first spectrum, current group settings)")
+        st.markdown(f"**Example fit: {row0['filename']}** (first spectrum, current settings)")
         try:
             with st.spinner("Fitting example..."):
                 ex_data, ex_parts = fit_one(row0, cfg1, cfg2, id_cfg, plot=True)  # group windows
@@ -1299,24 +1407,18 @@ def page_fit():
         except Exception as e:
             st.error(f"Example fit failed: {type(e).__name__}: {e}. Adjust the group settings.")
 
-    if g in ss.fits:
-        review_fits(g, grp, fnames, cfg1, cfg2, id_cfg, own_bck, windows_of)
-
-    left_over = [x for x in GROUPS if counts[x] and x not in ss.fits]
-    if left_over:
-        st.info(f"Still to fit: {', '.join(left_over)}. Then go to **{STEP_COMBINE}** "
-                f"(or **{STEPS[4]}** first, for SO₂ or carbonate peaks).")
-    else:
-        st.success(f"All groups fitted. Next: **{STEP_COMBINE}**, or **{STEPS[4]}** for SO₂ or carbonate peaks.")
+    if g in store:
+        review_fits(g, grp, fnames, cfg1, cfg2, id_cfg, own_bck, windows_of, store, final_key, word)
 
 
-def review_fits(g, grp, fnames, cfg1, cfg2, id_cfg, own_bck, windows_of):
+def review_fits(g, grp, fnames, cfg1, cfg2, id_cfg, own_bck, windows_of, store=None, final_key="final", word="group"):
     """Results of the group fit, plus a viewer to step through the fits and tweak each spectrum's background."""
-    res = ss.fits[g]
+    store = ss.fits if store is None else store
+    res = store[g]
     st.divider()
     for msg in ss.get(f"failed_{g}", []):
         st.warning(f"Not fitted: {msg}")
-    st.subheader(f"2. Results: {len(res)} fits ({g.lower()} group)")
+    st.subheader(f"2. Results: {len(res)} fits" + ("" if word == "all" else f" ({g.lower()} group)"))
     sel_key = f"f_{g}_view"
     # the selector holds the file name (an int index can come back as a string from the widget)
     if ss.get(sel_key) not in fnames:
@@ -1388,8 +1490,8 @@ def review_fits(g, grp, fnames, cfg1, cfg2, id_cfg, own_bck, windows_of):
                     for c in data.columns:
                         if c in upd.columns:
                             upd.at[upd.index[hit[0]], c] = data[c].iloc[0]
-                    ss.fits[g] = upd
-                    ss.pop("final", None)
+                    store[g] = upd
+                    ss.pop(final_key, None)
                     st.rerun()
             m1, m2, m3 = st.columns(3)
             m1.metric("Splitting", f"{data['Splitting'].iloc[0]:.3f} cm⁻¹")
@@ -1413,7 +1515,7 @@ def review_fits(g, grp, fnames, cfg1, cfg2, id_cfg, own_bck, windows_of):
                 st.markdown(f"<small>{label}</small>", unsafe_allow_html=True)
                 window_picker(spec_xy, {f"{label}: lower": (ok + "lower", lo_w), f"{label}: upper": (ok + "upper", up_w)},
                               f"rv_{g}_{which}_{i}", x_range=(lo_w[0] - 30, up_w[1] + 30), y_to_peak=True)
-        st.button("Reset to group windows", key=f"f_{g}_reset", disabled=not own_bck(fname),
+        st.button("Reset to group windows" if word == "group" else "Reset to the shared windows", key=f"f_{g}_reset", disabled=not own_bck(fname),
                   on_click=_reset_spectrum_windows, args=(g, fname))
 
 
@@ -1751,15 +1853,1603 @@ def corrected_splitting(combo, pkl, pref, err):
     return out
 
 
+
+# %% ----------------------------------------------------------------
+# Quick peak fitting (Quick_Peak_fitting notebook): fit everything with one set of settings and an average Ne
+# correction factor for the instrument, to get approximate densities while still on the Raman.
+
+QUICK = "Quick peak fitting"
+QUICK_STEPS = ("Data", QUICK)
+QUICK_EXCLUDE = "Ne, NE, Si, nodiad, Spectrum, CRR, no_diad, settings"
+
+
+def page_quick():
+    need("files", msg="Load your data first (**Data** in the sidebar). Metadata files are not needed here.")
+    s = settings()
+    st.header("Quick peak fitting")
+    st.markdown("Approximate densities while you are still on the Raman, e.g. to see what densities a new sample has "
+                "and adjust the laser power. No Ne line files are needed: the splitting is corrected with an average "
+                "Ne correction factor for your instrument, and all spectra are fitted with one set of settings. "
+                f"For final numbers, use the full workflow (**Mode** in the sidebar).")
+
+    # 1. Find the diads
+    st.subheader("A · Find the diads")
+    left, right = st.columns([1, 1.6], gap="large")
+    with left:
+        c1, c2 = st.columns(2)
+        inc = c1.text_input("File names contain", "", key="q_inc", help="Leave empty for all spectra.")
+        exc = c2.text_input("But not", QUICK_EXCLUDE, key="q_exc")
+        files = select_names(ss.files, inc, exc)
+        st.caption(f"{len(files)} diad spectra selected.")
+        if not files:
+            st.stop()
+        with st.expander("Peak identification", expanded=True):
+            c1, c2, c3 = st.columns(3)
+            id_kw = dict(prominence=c1.number_input("Prominence", value=12.0, key="q_prom"),
+                         width=c2.number_input("Width", value=1.0, key="q_width"),
+                         height=c3.number_input("Height", value=1.0, key="q_height"))
+            ex = parse_ranges(st.text_input("Exclude ranges (cm⁻¹)", "", key="q_ex",
+                                            help="Ignored when finding peaks, e.g. 1308-1309 for a known spike."))
+            id_cfg = pf.diad_id_config(exclude_range1=ex[0] if ex else None,
+                                       exclude_range2=ex[1] if len(ex) > 1 else None, **id_kw)
+    with right:
+        test_file = st.selectbox("Check one spectrum", files, key="q_test")
+        try:
+            _, figs, _ = call(pf.identify_diad_peaks, config=id_cfg, path=spectra_path(), filename=test_file,
+                              filetype=s["filetype"], plot_figure=True)
+            half, _ = st.columns([1.4, 1])
+            with half:
+                show_figs(figs)
+        except Exception as e:
+            st.error(f"Could not read {test_file}: {type(e).__name__}: {e}")
+            st.stop()
+
+    if st.button(f"Find the diads in all {len(files)} spectra", type="primary", key="q_find"):
+        with st.spinner(f"Finding peaks in {len(files)} spectra..."):
+            try:
+                (fp, _), _, _ = call(pf.loop_approx_diad_fits, spectra_path=spectra_path(), config=id_cfg,
+                                     Diad_Files=files, filetype=s["filetype"], plot_figure=False)
+            except Exception as e:
+                st.error(f"Peak finding failed: {type(e).__name__}: {e}")
+                st.stop()
+        ss.q_fp = fp.reset_index(drop=True)
+        for k in ("q_fits", "q_final"):
+            ss.pop(k, None)
+    if "q_fp" not in ss:
+        st.stop()
+    fp = ss.q_fp
+    if set(fp["filename"]) != set(files):
+        st.warning("The spectra selected have changed since the diads were found. Click the button above again.")
+    with st.expander(f"Approximate peak positions ({len(fp)} spectra)"):
+        cols = [c for c in ("filename", "approx_split", "Diad1_pos", "Diad2_pos", "Diad1_abs_prom",
+                            "Diad2_abs_prom", "HB1_abs_prom", "HB2_abs_prom", "C13_abs_prom") if c in fp]
+        st.dataframe(fp[cols], hide_index=True)
+    keep = st.checkbox("Leave out spectra where no diads were found", value=True, key="q_keepok",
+                       help="Spectra with no diad 1 or diad 2 position can't be fitted.")
+    grp = fp[fp["Diad1_pos"].notna() & fp["Diad2_pos"].notna()].reset_index(drop=True) if keep else fp
+    if len(grp) < len(fp):
+        st.caption(f"Left out (no diads found): {', '.join(fp.loc[~fp['filename'].isin(grp['filename']), 'filename'])}")
+    if not len(grp):
+        st.info("No diads were found. Adjust the peak identification settings.")
+        st.stop()
+
+    # 2. Fit (the same panel as step 3 of the full workflow, for one set of spectra)
+    st.divider()
+    ss.setdefault("q_fits", {})
+    old = ss.q_fits.get("Quick")
+    if old is not None and len(old) and "source_file" in old and not set(old["source_file"]) <= set(grp["filename"]):
+        del ss.q_fits["Quick"]  # the spectra changed since they were fitted
+        ss.pop("q_final", None)
+    st.subheader("B · Fit the diads")
+    st.caption("One set of settings for every spectrum (the Quick_Peak_fitting notebook's). Check the example fit, "
+               "fit them all, then step through the fits and drag the background windows of any that need it.")
+    fit_group_ui("Quick", grp, ss.q_fits, "q_final", word="all")
+    res = ss.q_fits.get("Quick")
+    if res is None or not len(res):
+        st.stop()
+
+    # 3. Approximate densities
+    st.divider()
+    st.subheader("C · Approximate densities")
+    c1, c2 = st.columns(2)
+    with c1:
+        pref = st.number_input("Average Ne correction factor for your instrument", value=0.9979, step=0.0001,
+                               format="%.6f", key="q_pref",
+                               help="From earlier sessions on the same instrument (e.g. the median from step 1 of "
+                                    "the full workflow).")
+        err = st.number_input("1σ of the Ne correction factor", value=2.465e-06, step=5e-07, format="%.3e",
+                              key="q_err")
+    with c2:
+        dens = DENSIMETERS[st.selectbox("Convert splitting to CO₂ density with", list(DENSIMETERS), index=1,
+                                        key="q_dens",
+                                        help="Densimeters are specific to an instrument; only use the one for yours.")]
+    combo = res.drop(columns=["source_file"], errors="ignore").copy()
+    combo["sec since midnight"] = 30000  # no metadata in quick mode; only used for a time-varying Ne correction
+    try:
+        kw = dict(df_combo=combo, Ne_pickle_str=None, pref_Ne=pref, Ne_err=err, CI_split=0.67, CI_neon=0.67)
+        if dens is None:
+            final = corrected_splitting(combo, None, pref, err)
+        elif dens[0] == "ucb":
+            final, _, _ = call(pf.calculate_density_ucb, Ne_line_combo=dens[1], temp="SupCrit", **kw)
+        else:
+            final, _, _ = call(pf.calculate_density_cornell, lab=dens[1], temp="SupCrit", **kw)
+    except Exception as e:
+        st.error(f"Could not calculate densities: {type(e).__name__}: {e}")
+        st.stop()
+    final = final.drop(columns=["sec since midnight"], errors="ignore").reset_index(drop=True)
+    ss.q_final = final
+    quick_results(final)
+
+
+def quick_results(final):
+    has_d = "Density g/cm3" in final
+    y, ye = ("Density g/cm3", "σ Density g/cm3") if has_d else ("Corrected_Splitting", "Corrected_Splitting_σ")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Spectra", len(final))
+    m2.metric(f"Median {'density (g/cm³)' if has_d else 'corrected splitting (cm⁻¹)'}", f"{final[y].median():.3f}")
+    if has_d:
+        m3.metric("Highest density (g/cm³)", f"{final[y].max():.3f}")
+    pts = final[["filename", "Corrected_Splitting", "Corrected_Splitting_σ", y, ye]].copy()
+    pts = pts.loc[:, ~pts.columns.duplicated()]
+    if has_d:
+        neg = int((pts[y] <= 0).sum())
+        pts = pts[pts[y] > 0]
+        if neg:
+            st.caption(f"{neg} spectra with a density of zero or below are not plotted (they are in the table).")
+    pts = pts.assign(x_lo=pts["Corrected_Splitting"] - pts["Corrected_Splitting_σ"],
+                     x_hi=pts["Corrected_Splitting"] + pts["Corrected_Splitting_σ"],
+                     y_lo=pts[y] - pts[ye], y_hi=pts[y] + pts[ye])
+    base = alt.Chart(pts)
+    xs, ys = alt.Scale(zero=False), alt.Scale(zero=False)
+    title_y = "Density (g/cm³)" if has_d else "Corrected splitting (cm⁻¹)"
+    if has_d:
+        layers = [base.mark_rule(color="grey").encode(x=alt.X("Corrected_Splitting:Q", scale=xs),
+                                                      y=alt.Y("y_lo:Q", scale=ys), y2="y_hi:Q"),
+                  base.mark_rule(color="grey").encode(x=alt.X("x_lo:Q", scale=xs), x2="x_hi:Q",
+                                                      y=alt.Y(f"{y}:Q", scale=ys))]
+        x_enc = alt.X("Corrected_Splitting:Q", title="Corrected splitting (cm⁻¹)", scale=xs)
+    else:
+        layers = []
+        x_enc = alt.X("n:Q", title="Spectrum")
+        pts["n"] = range(1, len(pts) + 1)
+        base = alt.Chart(pts)
+    dots = base.mark_point(filled=True, size=70, color="#d62728", stroke="black", strokeWidth=0.6).encode(
+        x=x_enc, y=alt.Y(f"{y}:Q", title=title_y, scale=ys),
+        tooltip=["filename", alt.Tooltip(f"{y}:Q", format=".4f"), alt.Tooltip(f"{ye}:Q", format=".4f"),
+                 alt.Tooltip("Corrected_Splitting:Q", format=".3f")])
+    show_names = st.checkbox("Label points with file names", value=False, key="q_labels")
+    if show_names:
+        layers.append(base.mark_text(align="left", dx=7, fontSize=9).encode(
+            x=x_enc, y=alt.Y(f"{y}:Q", scale=ys), text="filename"))
+    st.altair_chart(alt.layer(*layers, dots).properties(height=380).interactive(), width="stretch")
+
+    if has_d and {"σ Density g/cm3 (from Ne+peakfit)", "σ Density g/cm3 (from densimeter)"} <= set(final.columns):
+        with st.expander("Where the density uncertainty comes from"):
+            e = final[final[y] > 0]
+            long = pd.concat([
+                pd.DataFrame({"Density": e[y], "filename": e["filename"], "Source": lbl,
+                              "% error": 100 * e[col] / e[y]})
+                for lbl, col in (("Ne + peak fit", "σ Density g/cm3 (from Ne+peakfit)"),
+                                 ("Densimeter", "σ Density g/cm3 (from densimeter)"),
+                                 ("Overall", "σ Density g/cm3"))])
+            st.altair_chart(alt.Chart(long).mark_point(filled=True, size=50).encode(
+                x=alt.X("Density:Q", title="Density (g/cm³)", scale=alt.Scale(zero=False)),
+                y=alt.Y("% error:Q", title="% error"),
+                color=alt.Color("Source:N", scale=alt.Scale(range=["#17becf", "#1f77b4", "#e6b800"]),
+                                legend=alt.Legend(orient="top", title=None)),
+                tooltip=["filename", "Source", alt.Tooltip("% error:Q", format=".1f")]
+            ).properties(height=260).interactive(), width="stretch")
+            if "Corrected_Splitting_σ_Ne" in final and "Corrected_Splitting_σ_peak_fit" in final:
+                ne_pc = 100 * final["Corrected_Splitting_σ_Ne"] / (final["Corrected_Splitting_σ_Ne"]
+                                                                    + final["Corrected_Splitting_σ_peak_fit"])
+                st.caption(f"The Ne correction makes up a median {ne_pc.median():.0f}% of the splitting uncertainty.")
+
+    cols = [c for c in ("filename", "Splitting", "Split_σ", "Corrected_Splitting", "Corrected_Splitting_σ",
+                        "Density g/cm3", "σ Density g/cm3", "Preferred D") if c in final]
+    st.dataframe(final[cols], hide_index=True)
+    st.download_button("Download quick results (Excel)", to_excel({"Quick_fits": final}),
+                       file_name="Quick_peak_fits.xlsx", type="primary", key="q_dl")
+    with st.expander("All columns"):
+        st.dataframe(final, hide_index=True)
+
+
+# %% ----------------------------------------------------------------
+# EOS calculations (Examples 5a-5f): CO2 density <-> pressure <-> depth, Monte Carlo uncertainty, microthermometry,
+# and mixed H2O-CO2 fluids. Opened from the button near the documentation link in the sidebar.
+
+EOS_NAMES = {"SW96": "Span & Wagner (1996)", "SP94": "Sterner & Pitzer (1994)"}
+CRUST_MODELS = {
+    "Constant density": None,
+    "Two-step": "two-step",
+    "Three-step": "three-step",
+    "Four-step": "four-step",
+    "Ryan (1987), Lerner et al. (2021): Hawaii": "ryan_lerner",
+    "Denlinger & Flinders (2022), Lerner et al. (2024)": "denlinger_lerner",
+    "Mavko & Thompson (1983), DeBari & Greene (2011)": "mavko_debari",
+    "Hill & Zucca (1987)": "hill_zucca",
+    "Prezzi et al. (2009): Andes": "prezzi",
+    "Rasmussen et al. (2022): arcs": "rasmussen",
+}
+EOS_EXAMPLE_LABELS = {
+    "FI_basic": "Fluid inclusion densities (Example 5d)",
+    "FI_TC": "Densities with their own temperatures (Example 5a)",
+    "FI_temps": "Densities, temperatures, XH₂O and Fo (Example 5e)",
+    "LaPalma": "La Palma, Dayton et al. (2023) (Example 5c)",
+    "FI_kilauea": "Kīlauea 2018 fluid inclusions, DeVitre & Wieser (2024) (Example 5f)",
+    "Homog": "A day of microthermometry (Example 5a)",
+    "ExpCond": "Experimental conditions (Example 5f)",
+    "MI_XH2O": "Kīlauea melt inclusions: saturation pressure and XCO₂ (Example 5f)",
+}
+_EOS_EXAMPLES_CSV = {
+    "FI_basic": """\
+Sample,Density_g_cm3
+FI1,0.389845
+FI2,0.923179
+FI4,0.393791
+FI5,0.76928
+FI7,0.741868
+FI9,0.277135
+FI11,0.464556
+FI13,0.276345
+FI15,0.0707869
+FI17,0.451054
+FI19,0.0355395
+FI21,0.802605
+FI23,0.121702
+FI25,0.660509
+FI27,0.407325
+FI29,0.209963
+FI31,0.285324
+FI33,0.642488
+FI35,0.579733
+FI37,0.597615
+FI39,0.615056
+FI41,0.409778
+FI43,0.175582
+FI45,0.907225
+FI47,0.595579
+FI49,0.0181723
+FI51,0.45435
+FI53,0.757061
+FI55,0.7439
+FI57,0.377738
+FI59,0.330038
+FI61,0.192824
+FI63,0.553261
+FI65,0.615621
+FI67,0.762061
+FI69,0.629692
+FI71,0.457444
+FI73,0.824426
+FI75,0.696054
+FI77,0.297538
+""",
+    "FI_temps": """\
+Sample,Density_g_cm3,T_C,XH2O,Host_Fo_content
+FI1,0.458055,1048.9,0.0862584,0.897797
+FI2,0.492947,1015.92,0.0852116,0.83185
+FI4,0.484594,1041.59,0.0854622,0.88318
+FI5,0.494431,1034.94,0.0851671,0.86987
+FI7,0.476416,1034.82,0.0857075,0.86964
+FI9,0.449785,1030.51,0.0865064,0.861022
+FI11,0.414805,1037.95,0.0875558,0.875901
+FI13,0.45572,1015.74,0.0863284,0.831484
+FI15,0.460684,1030.42,0.0861795,0.86084
+FI17,0.441056,1006.82,0.0867683,0.813636
+FI19,0.49575,1026.76,0.0851275,0.853521
+FI21,0.464604,1014.54,0.0860619,0.829088
+FI23,0.414578,1014.51,0.0875627,0.829012
+FI25,0.453316,1000.52,0.0864005,0.801044
+FI27,0.469014,1044.78,0.0859296,0.889568
+FI29,0.424314,1038.11,0.0872706,0.876215
+FI31,0.476537,1003.08,0.0857039,0.806161
+FI33,0.485444,1036.86,0.0854367,0.873729
+FI35,0.454886,1007.36,0,0.814729
+FI37,0.469349,1007.03,0,0.814055
+FI39,0.232569,1034.07,0,0.868137
+FI41,0.203759,1025.57,0,0.851147
+FI43,0.266233,1040.44,0,0.880886
+FI45,0.25206,1021.69,0,0.843376
+FI47,0.20733,1035.48,0,0.870961
+FI49,0.227827,1011.64,0,0.82329
+FI51,0.298714,1035.73,0,0.871462
+FI53,0.224873,1019.44,0,0.83889
+FI55,0.299502,1034.32,0,0.868649
+FI57,0.228312,1030.98,0,0.861958
+FI59,0.823938,1019.63,0,0.839253
+FI61,0.852563,1030.27,0,0.86054
+FI63,0.852066,1031.43,0,0.862855
+FI65,0.830341,1039.11,0,0.878213
+FI67,0.882858,1030.96,0,0.861919
+FI69,0.891784,1040.11,0,0.880221
+FI71,0.860716,1029.66,0,0.859317
+FI73,0.144471,1000.95,0,0.801897
+FI74,0.12742,1000.95,0,0.801897
+FI75,0.120274,1000.95,0,0.801897
+FI76,0.118043,1000.95,0,0.801897
+FI77,0.100021,1000.95,0,0.801897
+FI78,0.125528,1000.95,0,0.801897
+FI79,0.146125,1000.95,0,0.801897
+FI80,0.123014,1000.95,0,0.801897
+FI81,0.180425,1000.95,0,0.801897
+FI82,0.189983,1000.95,0,0.801897
+FI83,0.16889,1000.95,0,0.801897
+FI84,0.144972,1000.95,0,0.801897
+FI85,0.133978,1000.95,0,0.801897
+FI86,0.126631,1000.95,0,0.801897
+FI87,0.139484,1000.95,0,0.801897
+FI88,0.123494,1000.95,0,0.801897
+FI89,0.127824,1000.95,0,0.801897
+FI90,0.109522,1000.95,0,0.801897
+FI91,0.0641347,1000.95,0,0.801897
+FI92,0.0551061,1000.95,0,0.801897
+FI93,0.0701951,1000.95,0,0.801897
+FI94,0.120983,1000.95,0,0.801897
+FI95,0.02,1000.95,0,0.801897
+""",
+    "FI_TC": """\
+Sample,Density_g_cm3,Temp in C
+FI1,0.1,1100
+FI2,0.4,1200
+FI3,0.7,1150
+FI4,1.1,1200
+FI5,1.5,1300
+""",
+    "FI_kilauea": """\
+Density_g_cm3
+0.176605
+0.180578
+0.180858
+0.147317
+0.102414
+0.0803778
+0.204097
+0.127332
+0.125537
+0.16775
+0.159701
+0.176282
+0.167494
+0.176797
+0.17633
+0.178826
+0.176438
+0.175105
+0.160511
+0.176875
+0.157899
+0.101636
+0.101804
+0.113647
+0.113666
+0.114718
+0.0989431
+0.0742651
+0.0447831
+0.0436817
+0.0875125
+0.0805707
+0.297532
+0.137238
+0.0904184
+0.0704659
+0.0750395
+0.0750335
+0.0789261
+0.0571477
+0.0711846
+0.0727867
+0.0723865
+0.0844741
+0.0634519
+0.0660197
+0.0627109
+0.227915
+0.0968173
+0.114885
+0.0935808
+0.0939651
+0.0746365
+0.127256
+0.151983
+0.12942
+0.188562
+0.152333
+0.116219
+0.130045
+0.142797
+0.268149
+0.212907
+0.102784
+0.101355
+0.0994334
+0.067634
+0.0909767
+0.0871293
+0.0986765
+0.215183
+0.130083
+0.0640455
+0.133797
+0.0533538
+0.0535889
+0.133794
+0.0638603
+0.185686
+0.0887918
+0.073196
+0.0805408
+0.116295
+0.1271
+0.0657622
+0.0559182
+0.0628467
+0.219377
+0.126707
+0.0786768
+0.0903319
+0.126214
+0.0770637
+0.060058
+0.0428755
+0.0796187
+0.143702
+0.130823
+0.0860573
+0.118696
+0.102053
+0.0835367
+0.0849264
+0.0934872
+0.0806257
+0.130631
+0.117929
+0.116702
+0.198979
+0.122376
+0.12637
+0.120522
+0.130238
+0.135465
+0.125361
+0.114318
+0.116408
+0.117806
+0.109444
+0.134293
+0.121505
+0.0632489
+0.0827469
+""",
+    "LaPalma": """\
+SAMPLE,FileName,Density (g/cm^3),Fo
+0,03 LM0 G1 FI1,0.875343,0.807341
+0,06 LM0 G2 FI1,0.78043,0.838388
+0,17 LM0 G3 FI3,0.936785,0.848989
+0,11 LM0 G3 FI1 (CRR),0.928828,0.848989
+0,19 LM0 G3 FI4,0.928514,0.848989
+0,24 LM0 G3 FI5,0.92845,0.848989
+0,13 LM0 G3 FI2,0.923662,0.848989
+0,28 LM0 G3 FI7,0.928584,0.851612
+0,30 LM0 G3 FI8,0.916107,0.851612
+0,26 LM0 G3 FI6,0.915071,0.851612
+0,34 LM0 G3 FI10,0.940057,0.847959
+0,36 LM0 G3 FI11,0.938317,0.847959
+0,32 LM0 G3 FI9,0.929378,0.847959
+0,41 LM0 G5 FI2,0.904796,0.857835
+0,39 LM0 G5 FI1,0.87954,0.857835
+0,43 LM0 G5 FI3,0.845183,0.857835
+0,54 LM0 G5 FI8 (CRR),0.91148,0.853526
+0,47 LM0 G5 FI5,0.925117,0.855035
+0,49 LM0 G5 FI6,0.921685,0.855035
+0,56 LM0 G5 FI9,0.917109,0.855035
+0,64 LM0 G6 FI2 (CRR),0.771258,0.818523
+0,60 LM0 G6 FI1,0.769158,0.818523
+0,73 LM0 G7 FI4,0.815905,0.82166
+0,75 LM0 G7 FI5,0.781358,0.82166
+0,69 LM0 G7 FI2,0.858711,0.821262
+0,71 LM0 G7 FI3,0.850895,0.821262
+0,79 LM0 G7 FI7,0.779352,0.821262
+0,67 LM0 G7 FI1,0.738395,0.821262
+0,85 LM0 G8 FI3,0.959811,0.857182
+0,02 LM0_G8_FI4,0.90472,0.849416
+0,04 LM0_G9_FI1,0.809634,0.806225
+2,01 LM-2 G1 FI1,0.875803,0.807932
+2,84 LM-2 G10 FI4,0.821356,0.814217
+2,78 LM-2 G10 FI1,0.821194,0.8044
+2,82 LM-2 G10 FI3,0.813774,0.8044
+2,80 LM-2 G10 FI2,0.802568,0.803441
+2,18 LM-2 G3 FI5,0.941523,0.855186
+2,13 LM-2 G3 FI3,0.927334,0.855186
+2,17 LM-2 G3 FI4 (CRR),0.893954,0.855186
+2,12 LM-2 G3 FI2 (CRR),0.941838,0.8565
+2,08 LM-2 G3 FI1 (CRR),0.916818,0.8565
+2,27 LM-2 G4 FI4,0.889767,0.840851
+2,25 LM-2 G4 FI3,0.879852,0.840851
+2,30 LM-2 G6 FI1,0.835748,0.805124
+2,32 LM-2 G6 FI2,0.824109,0.805124
+2,34 LM-2 G6 FI3,0.873575,0.805209
+2,42 LM-2 G7 FI5,0.912041,0.842961
+2,48 LM-2 G7 FI8,0.900444,0.842961
+2,44 LM-2 G7 FI6,0.893345,0.842961
+2,38 LM-2 G7 FI2,0.948373,0.846418
+2,46 LM-2 G7 FI7,0.942425,0.846418
+2,36 LM-2 G7 FI1,0.942062,0.846418
+2,40 LM-2 G7 FI3,0.938681,0.846418
+2,52 LM-2 G8 FI2,0.885568,0.817978
+2,56 LM-2 G8 FI4,0.883182,0.817978
+2,54 LM-2 G8 FI3,0.860377,0.817978
+2,50 LM-2 G8 FI1,0.858931,0.817978
+2,58 LM-2 G8 FI5,0.855869,0.817978
+2,76 LM-2 G9 FI9,0.981088,0.855674
+2,74 LM-2 G9 FI8,0.957259,0.855674
+2,70 LM-2 G9 FI7,0.941395,0.855674
+2,62 LM-2 G9 FI2,0.939937,0.855674
+2,60 LM-2 G9 FI1,0.931827,0.855674
+2,68 LM-2 G9 FI5,0.920052,0.858702
+4,33 LM4 G10 FI1,0.883142,0.817535
+4,35 LM4 G10 FI2,0.88019,0.817535
+4,37 LM4 G11 FI1,0.802879,0.807883
+4,41 LM4 G11 FI3,0.796047,0.807883
+4,39 LM4 G11 FI2,0.790258,0.807883
+4,45 LM4 G11 FI5,0.838458,0.807025
+4,43 LM4 G11 FI4,0.821713,0.807025
+4,49 LM4 G12 FI2,0.82784,0.814658
+4,47 LM4 G12 FI1,0.826703,0.814658
+4,57  LM4 G15 FI2,0.895228,0.814951
+4,09 LM4 G15 FI8,0.891012,0.814951
+4,07 LM4 G15 FI7,0.886514,0.814951
+4,05 LM4 G15 FI6,0.87694,0.814951
+4,59 LM4 G15 FI3,0.84823,0.814951
+4,55 LM4 G15 FI1,0.833456,0.814951
+4,03 LM4 G15 FI4,0.853889,0.79595
+4,01 LM4 G15 FI5,0.834792,0.79595
+4,13 LM4 G16 FI2,0.884012,0.799693
+4,11 LM4 G16 FI1,0.871429,0.799693
+4,11 LM4 G3 FI1,0.871827,0.802685
+4,13 LM4 G3 FI2,0.896365,0.79995
+4,18 LM4 G5 FI1,0.81952,0.803139
+4,22 LM4 G7 FI1,0.901146,0.823838
+4,25 LM4 G8 FI1,0.933373,0.802868
+4,27 LM4 G8 FI2,0.823968,0.801127
+4,29 LM4 G8 FI3,0.801258,0.801127
+6,01 LM6 G1 FI1,0.83343,0.804681
+6,07 LM6 G1 FI4,0.831903,0.804335
+6,03 LM6 G1 FI2,0.879573,0.801251
+6,05 LM6 G1 FI3,0.796166,0.801251
+6,72 LM6 G10 FI1,0.848642,0.818041
+6,09 LM6 G2 FI1,0.807919,0.81445
+6,11 LM6 G3 FI1,0.845095,0.800394
+6,11 LM6 G4 FI6,0.85319,0.806418
+6,03 LM6 G4 FI2,0.847239,0.807622
+6,05 LM6 G4 FI3,0.847081,0.807622
+6,50 LM6 G8 FI18,0.907188,0.823786
+6,46 LM6 G8 FI15,0.903078,0.823786
+6,34 LM6 G8 FI9,0.898324,0.823786
+6,48 LM6 G8 FI16,0.89779,0.823786
+6,42 LM6 G8 FI13,0.896873,0.823786
+6,36 LM6 G8 FI10,0.892459,0.823786
+6,38 LM6 G8 FI11,0.892183,0.823786
+6,52 LM6 G8 FI20,0.857856,0.823786
+6,28 LM6 G8 FI2,0.908746,0.825611
+6,30 LM6 G8 FI4,0.908053,0.825611
+6,32 LM6 G8 FI5,0.905506,0.825611
+6,26 LM6 G8 FI1,0.877847,0.825611
+6,62 LM6 G8 FI30,0.89718,0.832297
+6,60 LM6 G8 FI31,0.894961,0.832297
+6,54 LM6 G8 FI21,0.897539,0.826493
+""",
+    "Homog": """\
+T_c_Homog,Sample,homog_to
+30,FI1,L
+25,FI2,L
+20,FI3,L
+15,FI4,V
+10,FI5,L
+5,FI6,L
+0,FI7,L
+-5,FI8,L
+-10,FI9,L
+-15,FI10,L
+-20,FI11,L
+-25,FI12,L
+-30,FI13,L
+-35,FI14,V
+""",
+    "ExpCond": """\
+Experiment,P_kbar,XH2O,T_K
+test1,1,0.1,1200
+test2,2,0.2,1400
+test3,4,0,800
+test4,1,0,1500
+test5,0.5,1,1200
+test6,0.2,1,1200
+test7,3,0.3,1200
+test8,5,0.5,1200
+test9,10,0.1,1200
+test10,12,0,1200
+test11,5,0,1200
+test12,2,0,1200
+test13,3,0,1200
+test14,4,0,1200
+test15,5,0,1200
+""",
+    "MI_XH2O": """\
+Sat P (Bars),XCO2 (molar)
+310,0.959107
+360,0.963423
+430,0.968782
+970,0.986911
+600,0.978391
+590,0.977872
+610,0.977936
+1040,0.987259
+1010,0.98683
+50,0.776521
+700,0.980463
+530,0.975491
+900,0.984789
+390,0.969426
+790,0.981624
+350,0.961671
+420,0.970506
+670,0.976191
+430,0.970789
+830,0.985864
+640,0.979014
+590,0.977061
+740,0.981996
+650,0.981395
+680,0.980341
+760,0.983105
+970,0.986328
+380,0.963021
+790,0.982659
+560,0.965618
+830,0.974682
+1470,0.984738
+720,0.969914
+680,0.971606
+910,0.976437
+700,0.970586
+870,0.974362
+800,0.975573
+910,0.978374
+300,0.943107
+670,0.973002
+330,0.961848
+470,0.972481
+640,0.981376
+750,0.981975
+340,0.967224
+650,0.979691
+500,0.975628
+250,0.958947
+280,0.958227
+460,0.973346
+960,0.983155
+2110,0.990094
+210,0.922521
+780,0.987888
+780,0.9839
+350,0.940452
+390,0.953202
+380,0.954025
+390,0.953041
+410,0.954533
+130,0.890319
+180,0.908913
+190,0.914514
+340,0.949632
+180,0.922047
+20,0.494103
+280,0.964107
+480,0.995854
+360,0.994854
+190,0.948876
+630,0.963479
+380,0.94854
+440,0.955687
+450,0.95617
+440,0.953286
+40,0.74257
+50,0.774532
+40,0.735565
+30,0.647492
+150,0.935276
+40,0.705971
+50,0.772124
+80,0.843587
+330,0.941494
+310,0.931451
+300,0.941799
+400,0.948973
+520,0.960155
+50,0.826438
+140,0.913384
+180,0.938955
+240,0.948876
+280,0.956041
+390,0.962514
+340,0.966291
+50,0.78982
+20,0.434565
+40,0.747296
+70,0.844913
+420,0.958336
+40,0.764205
+60,0.846291
+""",
+}
+
+
+def eos_example(name):
+    return pd.read_csv(io.StringIO(_EOS_EXAMPLES_CSV[name]))
+
+
+@st.cache_data(show_spinner=False)
+def _has_coolprop():
+    try:
+        import CoolProp  # noqa: F401  (needed by DiadFit for the Span & Wagner EOS)
+        return True
+    except Exception:
+        return False
+
+
+def _guess(cols, words):
+    low = {c: str(c).lower() for c in cols}
+    for w in words:
+        for c in cols:
+            if w in low[c]:
+                return c
+    return None
+
+
+def eos_data(key, default, examples, help=None):
+    """Editable table of inputs: type or paste values, upload a spreadsheet, or load an example.
+    Returns (table, sig); sig changes when the source changes (used in widget keys that depend on the columns)."""
+    src = st.radio("Input", ["Type or paste", "Upload a spreadsheet", "Example"], horizontal=True,
+                   key=key + "_src", help=help)
+    df, sig = default, "typed"
+    if src == "Upload a spreadsheet":
+        up = st.file_uploader("Spreadsheet (.xlsx or .csv)", type=["xlsx", "xls", "csv"], key=key + "_up")
+        if up is None:
+            st.caption("Or switch to **Example** to try one of the DiadFit examples.")
+            return None, None
+        try:
+            if up.name.lower().endswith(".csv"):
+                df = pd.read_csv(up)
+                sig = up.name
+            else:
+                sheets = pd.ExcelFile(up).sheet_names
+                sheet = st.selectbox("Sheet", sheets, key=key + "_sheet") if len(sheets) > 1 else sheets[0]
+                df = pd.read_excel(up, sheet_name=sheet)
+                sig = f"{up.name}:{sheet}"
+        except Exception as e:
+            st.error(f"Could not read {up.name}: {type(e).__name__}: {e}")
+            return None, None
+    elif src == "Example":
+        name = st.selectbox("Example", examples, format_func=EOS_EXAMPLE_LABELS.get, key=key + "_ex")
+        df, sig = eos_example(name), name
+    sig = re.sub(r"\W+", "_", str(sig))[:40]
+    with st.expander(f"Data ({len(df)} rows): edit cells, paste from Excel or add rows", expanded=len(df) <= 6):
+        df = st.data_editor(df, num_rows="dynamic", hide_index=True, width="stretch", key=f"{key}_ed_{sig}")
+    return df.reset_index(drop=True), sig
+
+
+def col_pick(df, label, words, key, optional=False, numeric=True, help=None):
+    cols = [c for c in df.columns if not numeric or pd.to_numeric(df[c], errors="coerce").notna().any()]
+    opts = ([None] if optional else []) + cols
+    if not opts:
+        st.error(f"No column for {label.lower()}.")
+        st.stop()
+    g = _guess(cols, words)
+    idx = opts.index(g) if g in opts else 0
+    return st.selectbox(label, opts, index=idx, key=key, help=help,
+                        format_func=lambda c: "(none)" if c is None else str(c))
+
+
+def num_col(df, col):
+    return pd.to_numeric(df[col], errors="coerce").reset_index(drop=True)
+
+
+def temp_input(df, key, sig, default_C=1150.0, label="Entrapment temperature"):
+    """Entrapment temperature in K for each row: one value, or a column in °C or K."""
+    has_col = _guess(df.columns, ["t_c", "temp", "t_k", "tk"]) is not None
+    how = st.radio(label, ["One value", "From a column"], index=1 if has_col else 0, horizontal=True,
+                   key=f"{key}_how_{sig}")
+    if how == "One value":
+        t_c = st.number_input("Temperature (°C)", value=default_C, step=10.0, key=key + "_tc")
+        return pd.Series(t_c + 273.15, index=range(len(df)), dtype=float), f"{t_c:g} °C"
+    a, b = st.columns([2, 1])
+    with a:
+        col = col_pick(df, "Temperature column", ["t_c", "temp", "t_k", "tk"], f"{key}_col_{sig}")
+    guess_k = bool(re.search(r"(^|[_\s])k($|[_\s)])|t_k|kelvin", str(col).lower()))
+    unit = b.radio("Unit", ["°C", "K"], index=1 if guess_k else 0, key=f"{key}_unit_{sig}_{col}")
+    t = num_col(df, col)
+    return (t + 273.15 if unit == "°C" else t), f"column {col} ({unit})"
+
+
+def eos_choice(key, label="CO₂ equation of state"):
+    cp = _has_coolprop()
+    eos = st.radio(label, list(EOS_NAMES), format_func=EOS_NAMES.get, index=0 if cp else 1, horizontal=True,
+                   key=key)
+    if eos == "SW96" and not cp:
+        st.warning("Span & Wagner (1996) needs the CoolProp package (`conda install -c conda-forge coolprop`, "
+                   "then restart the app). Use Sterner & Pitzer (1994) instead.")
+        st.stop()
+    return eos
+
+
+def crust_input(key, mc=False):
+    """Crustal density model -> (keyword arguments for DiadFit, short description)."""
+    names = [n for n in CRUST_MODELS if not (mc and CRUST_MODELS[n] == "four-step")]
+    name = st.selectbox("Crustal density model (pressure → depth)", names, key=key + "_model",
+                        help="The published profiles return no depth outside the range they cover.")
+    m = CRUST_MODELS[name]
+    if m is None:
+        rho = st.number_input("Crustal density (kg/m³)", value=2700.0, step=50.0, key=key + "_rho")
+        return dict(crust_dens_kgm3=float(rho)), f"{rho:g} kg/m³"
+    if m in ("two-step", "three-step", "four-step"):
+        n = {"two-step": 2, "three-step": 3, "four-step": 4}[m]
+        d_def, r_def = {2: ((14.0,), (2800.0, 3100.0)), 3: ((5.0, 14.0), (2700.0, 3000.0, 3100.0)),
+                        4: ((5.0, 14.0, 20.0), (2700.0, 3000.0, 3100.0, 4000.0))}[n]
+        kw = dict(model=m)
+        cols = st.columns(n)
+        for j in range(n):
+            kw[f"rho{j + 1}"] = float(cols[j].number_input(f"ρ{j + 1} (kg/m³)", value=r_def[j], step=50.0,
+                                                           key=f"{key}_r{j}_{n}"))
+        cols = st.columns(n)
+        for j in range(n - 1):
+            kw[f"d{j + 1}"] = float(cols[j + 1].number_input(f"Step {j + 1} depth (km)", value=d_def[j], step=1.0,
+                                                             key=f"{key}_d{j}_{n}",
+                                                             help="Depth below the surface where the density changes."))
+        st.caption("ρ1 from the surface to the first step, ρ2 below it" + (", and so on." if n > 2 else "."))
+        return kw, f"{name.lower()} ({', '.join(f'{v:g}' for k_, v in kw.items() if k_ != 'model')})"
+    return dict(model=m), name
+
+
+def eos_chart(df, x, y, yerr=None, xerr=None, color=None, reverse_y=False, height=360, tooltip=None, xtitle=None,
+              ytitle=None, label=None):
+    d = df.copy()
+    xs, ys = alt.Scale(zero=False), alt.Scale(zero=False, reverse=reverse_y)
+    base = alt.Chart(d)
+    layers = []
+    if yerr is not None:
+        d["_ylo"], d["_yhi"] = d[y] - d[yerr], d[y] + d[yerr]
+        base = alt.Chart(d)
+        layers.append(base.mark_rule(color="grey").encode(x=alt.X(f"{x}:Q", scale=xs),
+                                                          y=alt.Y("_ylo:Q", scale=ys), y2="_yhi:Q"))
+    if xerr is not None:
+        d["_xlo"], d["_xhi"] = d[x] - d[xerr], d[x] + d[xerr]
+        base = alt.Chart(d)
+        layers.append(base.mark_rule(color="grey").encode(x=alt.X("_xlo:Q", scale=xs), x2="_xhi:Q",
+                                                          y=alt.Y(f"{y}:Q", scale=ys)))
+    enc = dict(x=alt.X(f"{x}:Q", title=xtitle or str(x), scale=xs), y=alt.Y(f"{y}:Q", title=ytitle or str(y), scale=ys),
+               tooltip=tooltip or [x, y])
+    if color is not None:
+        enc["color"] = alt.Color(f"{color}:N", legend=alt.Legend(orient="top", title=str(color)))
+        layers.append(base.mark_point(filled=True, size=60, stroke="black", strokeWidth=0.5).encode(**enc))
+    else:
+        layers.append(base.mark_point(filled=True, size=60, color="#d62728", stroke="black", strokeWidth=0.5)
+                      .encode(**enc))
+    if label is not None:
+        layers.append(base.mark_text(align="left", dx=7, fontSize=9).encode(x=alt.X(f"{x}:Q", scale=xs),
+                                                                         y=alt.Y(f"{y}:Q", scale=ys), text=f"{label}:N"))
+    st.altair_chart(alt.layer(*layers).properties(height=height).interactive(), width="stretch")
+
+
+def _safe_name(s):
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(s)).strip("_") or "results"
+
+
+def page_eos():
+    st.header("EOS calculations")
+    st.markdown("Convert CO₂ densities to pressures and depths, propagate uncertainties, work up microthermometry, "
+                "and correct for H₂O in the fluid, using the equations of state in DiadFit (Examples 5a–5f). "
+                "This works on its own; you don't need to load spectra. Use any step in the sidebar to go back.")
+    tabs = st.tabs(["Pressure and depth", "Uncertainty (Monte Carlo)", "Microthermometry",
+                    "P, T and density", "H₂O–CO₂ fluids"])
+    with tabs[0]:
+        eos_pressure_depth()
+    with tabs[1]:
+        eos_monte_carlo()
+    with tabs[2]:
+        eos_microthermometry()
+    with tabs[3]:
+        eos_ptd()
+    with tabs[4]:
+        eos_h2o()
+
+
+def eos_pressure_depth():
+    st.markdown("Pressure from each fluid inclusion's CO₂ density and entrapment temperature (along its isochore), "
+                "then depth from a crustal density model.")
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        df, sig = eos_data("e1", pd.DataFrame({"Sample": ["FI1", "FI2"], "Density_g_cm3": [0.9, 0.4]}),
+                           ["FI_basic", "FI_TC", "LaPalma", "FI_temps"])
+        if df is None or not len(df):
+            return
+        a, b = st.columns(2)
+        with a:
+            dcol = col_pick(df, "CO₂ density column (g/cm³)", ["dens"], f"e1_d_{sig}")
+        with b:
+            scol = col_pick(df, "Sample name column", ["sample", "file", "name", "id"], f"e1_s_{sig}",
+                            optional=True, numeric=False)
+        t_k, t_desc = temp_input(df, "e1_t", sig)
+        eos = eos_choice("e1_eos")
+        crust, c_desc = crust_input("e1_c")
+    rho = num_col(df, dcol)
+    ok = rho.notna() & t_k.notna()
+    if not ok.any():
+        right.info("Enter at least one density and temperature.")
+        return
+    try:
+        P, _, _ = call(pf.calculate_P_for_rho_T, CO2_dens_gcm3=rho[ok].reset_index(drop=True),
+                       T_K=t_k[ok].reset_index(drop=True), EOS=eos)
+        D, _, _ = call(pf.convert_pressure_to_depth, P_kbar=P["P_kbar"], **crust)
+    except Exception as e:
+        right.error(f"Calculation failed: {type(e).__name__}: {e}")
+        return
+    src = df[ok.to_numpy()].reset_index(drop=True)
+    out = pd.DataFrame({"Sample": src[scol].astype(str) if scol is not None else [f"{i + 1}" for i in range(len(src))],
+                        "CO2_dens_gcm3": rho[ok].to_numpy(), "T_C": t_k[ok].to_numpy() - 273.15,
+                        "P_kbar": np.asarray(P["P_kbar"], float), "P_MPa": np.asarray(P["P_MPa"], float),
+                        "Depth_km": np.asarray(D, float)})
+    extra = [c for c in src.columns if c not in (dcol, scol)]
+    out = pd.concat([out, src[extra].add_prefix("in: ")], axis=1)
+    with right:
+        st.subheader("Results")
+        if len(out) == 1:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Pressure", f"{out['P_kbar'].iloc[0]:.3f} kbar")
+            m2.metric("Pressure", f"{out['P_MPa'].iloc[0]:.1f} MPa")
+            m3.metric("Depth", f"{out['Depth_km'].iloc[0]:.2f} km" if np.isfinite(out['Depth_km'].iloc[0]) else "–")
+        else:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Inclusions", len(out))
+            m2.metric("Median pressure", f"{out['P_kbar'].median():.2f} kbar")
+            m3.metric("Median depth", f"{out['Depth_km'].median():.1f} km")
+            num = [c for c in out.columns if c not in ("Sample",) and pd.to_numeric(out[c], errors="coerce").notna().any()]
+            a, b, c = st.columns(3)
+            xc = a.selectbox("x axis", num, index=0, key="e1_x")
+            yc = b.selectbox("y axis", ["Depth_km", "P_kbar", "P_MPa"], key="e1_y")
+            cc = c.selectbox("Colour by", [None] + [x for x in out.columns if x.startswith("in: ")], key="e1_col",
+                             format_func=lambda v: "(none)" if v is None else v)
+            plot = out.assign(**{xc: pd.to_numeric(out[xc], errors="coerce")})
+            eos_chart(plot, xc, yc, color=cc, reverse_y=True,
+                      tooltip=["Sample", alt.Tooltip("CO2_dens_gcm3:Q", format=".4f"),
+                               alt.Tooltip("P_kbar:Q", format=".3f"), alt.Tooltip("Depth_km:Q", format=".2f")])
+        if out["Depth_km"].isna().any():
+            st.caption(f"{int(out['Depth_km'].isna().sum())} pressures are outside the range of the crustal "
+                       "density model, so they have no depth.")
+        st.caption(f"{EOS_NAMES[eos]}; temperature: {t_desc}; crust: {c_desc}.")
+        st.dataframe(out, hide_index=True)
+        st.download_button("Download (Excel)", to_excel({"Pressure_depth": out}), file_name="FI_pressure_depth.xlsx",
+                           key="e1_dl")
+        if len(out) > 1 and st.checkbox("Compare crustal density models (Example 5d)", key="e1_cmp"):
+            rows = []
+            for name, m in CRUST_MODELS.items():
+                kw = dict(crust_dens_kgm3=crust.get("crust_dens_kgm3", 2700.0)) if m is None else (
+                    crust if crust.get("model") == m else
+                    {"two-step": dict(model=m, d1=14.0, rho1=2800.0, rho2=3100.0),
+                     "three-step": dict(model=m, d1=5.0, d2=14.0, rho1=2700.0, rho2=3000.0, rho3=3100.0),
+                     "four-step": dict(model=m, d1=5.0, d2=14.0, d3=20.0, rho1=2700.0, rho2=3000.0, rho3=3100.0,
+                                       rho4=4000.0)}.get(m, dict(model=m)))
+                try:
+                    dd, _, _ = call(pf.convert_pressure_to_depth, P_kbar=P["P_kbar"], **kw)
+                    rows.append(pd.DataFrame({"CO2_dens_gcm3": out["CO2_dens_gcm3"], "Depth_km": np.asarray(dd, float),
+                                              "Sample": out["Sample"], "Model": name}))
+                except Exception:
+                    pass
+            cmp_df = pd.concat(rows) if rows else pd.DataFrame()
+            if len(cmp_df):
+                st.altair_chart(alt.Chart(cmp_df.dropna()).mark_point(filled=True, size=40).encode(
+                    x=alt.X("CO2_dens_gcm3:Q", title="CO₂ density (g/cm³)"),
+                    y=alt.Y("Depth_km:Q", title="Depth (km)", scale=alt.Scale(reverse=True)),
+                    color=alt.Color("Model:N", legend=alt.Legend(orient="bottom", columns=2, title=None)),
+                    tooltip=["Sample", "Model", alt.Tooltip("Depth_km:Q", format=".2f")]
+                ).properties(height=360).interactive(), width="stretch")
+                st.caption("Step models not selected above use the defaults of Example 5d; the constant density is "
+                           "the one above (or 2700 kg/m³).")
+
+
+def _err_input(label, key, default, unit, pct_ok=True, dist_default="normal"):
+    """± uncertainty: (value, 'Abs' or 'Perc', 'normal' or 'uniform')."""
+    a, b, c = st.columns([1.2, 1, 1])
+    v = a.number_input(f"± {label}", value=float(default), min_value=0.0, key=key + "_v", format="%.4g")
+    t = b.selectbox("As", ["Abs", "Perc"], format_func={"Abs": unit, "Perc": "%"}.get, key=key + "_t",
+                    disabled=not pct_ok)
+    d = c.selectbox("Distribution", ["normal", "uniform"], index=0 if dist_default == "normal" else 1, key=key + "_d")
+    return v, t, d
+
+
+def eos_monte_carlo():
+    st.markdown("Propagate uncertainty in entrapment temperature, CO₂ density, crustal density and XH₂O into "
+                "pressure and depth by Monte Carlo simulation (Examples 5c and 5e). Each inclusion is simulated "
+                "N times; the spread gives its 1σ.")
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        df, sig = eos_data("e2", pd.DataFrame({"Sample": ["FI1", "FI2"], "Density_g_cm3": [0.9, 0.4]}),
+                           ["LaPalma", "FI_temps", "FI_basic"])
+        if df is None or not len(df):
+            return
+        a, b = st.columns(2)
+        with a:
+            dcol = col_pick(df, "CO₂ density column (g/cm³)", ["dens"], f"e2_d_{sig}")
+        with b:
+            scol = col_pick(df, "Sample name column", ["file", "sample", "name", "id"], f"e2_s_{sig}",
+                            optional=True, numeric=False)
+        t_k, t_desc = temp_input(df, "e2_t", sig)
+        st.markdown("**Uncertainties (1σ)**")
+        eT = _err_input("temperature", "e2_eT", 50, "K")
+        eD = _err_input("CO₂ density", "e2_eD", 0.002925, "g/cm³")
+        eos = eos_choice("e2_eos")
+        crust, c_desc = crust_input("e2_c", mc=True)
+        eC = (0.0, "Abs", "normal")
+        if "crust_dens_kgm3" in crust:
+            eC = _err_input("crustal density", "e2_eC", 0, "kg/m³")
+        use_h2o = st.checkbox("Include H₂O in the fluid (Duan & Zhang 2006; much slower)", key="e2_h2o",
+                              help="Uses the mixed H₂O–CO₂ EOS for every simulation, assuming H was lost.")
+        xh = None
+        if use_h2o:
+            hcol = _guess(df.columns, ["xh2o"])
+            how = st.radio("XH₂O", ["One value", "From a column"], index=1 if hcol else 0, horizontal=True,
+                           key=f"e2_xh_how_{sig}")
+            if how == "One value":
+                xh = st.number_input("XH₂O (molar)", value=0.1, min_value=0.0, max_value=1.0, step=0.01, key="e2_xh")
+            else:
+                xh = num_col(df, col_pick(df, "XH₂O column", ["xh2o"], f"e2_xhc_{sig}"))
+            eX = _err_input("XH₂O", "e2_eX", 0.05, "abs.")
+        a, b = st.columns(2)
+        n_dup = int(a.number_input("Simulations per inclusion", value=1000, min_value=50, max_value=20000, step=100,
+                                   key="e2_n"))
+        rho = num_col(df, dcol)
+        ok = (rho.notna() & t_k.notna()).to_numpy()
+        names = (df[scol].astype(str) if scol is not None else pd.Series([f"FI {i + 1}" for i in range(len(df))]))[ok]
+        names = names.reset_index(drop=True)
+        fig_i = b.selectbox("Show the simulation for", range(len(names)), format_func=lambda i: names.iloc[i],
+                            key=f"e2_fig_{sig}") if len(names) else 0
+        n_calc = int(ok.sum()) * n_dup
+        if use_h2o and n_calc > 20000:
+            st.warning(f"That is {n_calc:,} mixed-fluid calculations, which can take many minutes. Try fewer "
+                       "simulations first.")
+        go = st.button(f"Run {n_calc:,} simulations", type="primary", key="e2_go", disabled=not ok.any())
+    if go:
+        kw = dict(sample_ID=names, CO2_dens_gcm3=rho[ok].reset_index(drop=True),
+                  T_K=t_k[ok].reset_index(drop=True), multiprocess=False, EOS=eos, N_dup=n_dup,
+                  plot_figure=False, fig_i=0,
+                  error_T_K=eT[0], error_type_T_K=eT[1], error_dist_T_K=eT[2],
+                  error_CO2_dens=eD[0], error_type_CO2_dens=eD[1], error_dist_CO2_dens=eD[2],
+                  error_crust_dens=eC[0], error_type_crust_dens=eC[1], error_dist_crust_dens=eC[2], **crust)
+        if use_h2o:
+            kw.update(XH2O=(xh[ok].reset_index(drop=True) if isinstance(xh, pd.Series) else xh),
+                      error_XH2O=eX[0], error_type_XH2O=eX[1], error_dist_XH2O=eX[2])
+        with right, st.spinner(f"Running {n_calc:,} simulations..."):
+            try:
+                (av, allr, _), _, _ = call(pf.propagate_FI_uncertainty, **kw)
+            except Exception as e:
+                st.error(f"Simulation failed: {type(e).__name__}: {e}")
+                return
+            # The figure, for the chosen inclusion only: DiadFit's figure code fails for any inclusion but the first
+            # (it looks up row 0 by label), so it is made from a separate run of that one inclusion.
+            one = {k_: (v_.iloc[[int(fig_i)]].reset_index(drop=True) if isinstance(v_, pd.Series) else v_)
+                   for k_, v_ in kw.items()}
+            one.update(plot_figure=True, fig_i=0)
+            ss.e2_fig_name = names.iloc[int(fig_i)]
+            try:
+                _, figs, _ = call(pf.propagate_FI_uncertainty, _dpi=90, **one)
+            except Exception:
+                figs = []
+        src = df[ok].reset_index(drop=True)
+        ss.e2_res = (av.reset_index(drop=True), allr, figs, src, f"{EOS_NAMES[eos if not use_h2o else 'SW96']}"
+                     + ("" if not use_h2o else " → Duan & Zhang (2006) with H₂O") + f"; T: {t_desc}; crust: {c_desc}")
+    if "e2_res" not in ss:
+        right.info("Set the uncertainties, then run the simulations.")
+        return
+    av, allr, figs, src, desc = ss.e2_res
+    with right:
+        st.subheader("Results")
+        st.caption(desc)
+        num_src = [c for c in src.columns if pd.to_numeric(src[c], errors="coerce").notna().any()]
+        plot = pd.concat([av, src.add_prefix("in: ")], axis=1)
+        dcol_av = "SingleCalc_D_km" if "SingleCalc_D_km" in av else "Mean_MC_D_km"
+        pcol_av = "SingleCalc_P_kbar" if "SingleCalc_P_kbar" in av else "Mean_MC_P_kbar"
+        a, b, c = st.columns(3)
+        xopts = [f"in: {c_}" for c_ in num_src]
+        xc = a.selectbox("x axis", xopts, index=xopts.index("in: Fo") if "in: Fo" in xopts else 0, key="e2_x")
+        yc = b.selectbox("y axis", ["Depth (km)", "Pressure (kbar)"], key="e2_y")
+        cc = c.selectbox("Colour by", [None] + [f"in: {c_}" for c_ in src.columns], key="e2_c",
+                         format_func=lambda v: "(none)" if v is None else v)
+        ycol, ecol = ((dcol_av, "std_dev_MC_D_km_from_percentile" if "std_dev_MC_D_km_from_percentile" in av
+                       else "std_dev_MC_D_km") if yc.startswith("Depth") else
+                      (pcol_av, "std_dev_MC_P_kbar_from_percentile" if "std_dev_MC_P_kbar_from_percentile" in av
+                       else "std_dev_MC_P_kbar"))
+        plot = plot.assign(**{xc: pd.to_numeric(plot[xc], errors="coerce")})
+        if cc is not None:
+            plot[cc] = plot[cc].astype(str)
+        eos_chart(plot, xc, ycol, yerr=ecol, color=cc, reverse_y=True, ytitle=f"{yc} ± 1σ",
+                  tooltip=[alt.Tooltip(f"{ycol}:Q", format=".3f"), alt.Tooltip(f"{ecol}:Q", format=".3f")]
+                  + ([alt.Tooltip(av.columns[0])] if len(av.columns) else []))
+        if figs:
+            with st.expander(f"Simulations for {ss.get('e2_fig_name', 'one inclusion')} (DiadFit figure)"):
+                show_figs(figs)
+        st.dataframe(av, hide_index=True)
+        c1, c2 = st.columns(2)
+        c1.download_button("Download averages (Excel)", to_excel({"MC_Av": pd.concat([av, src.add_prefix("in: ")], axis=1)}),
+                           file_name="FI_MonteCarlo_averages.xlsx", type="primary", key="e2_dl1")
+        c2.download_button(f"Download all {len(allr):,} simulations (CSV)", allr.to_csv(index=False).encode(),
+                           file_name="FI_MonteCarlo_all.csv", key="e2_dl2")
+
+
+def eos_microthermometry():
+    st.markdown("Microthermometry with the Span & Wagner (1996) liquid–vapour curve (Example 5a): density from the "
+                "homogenisation temperature, its uncertainty, and the densities of coexisting liquid and gas.")
+    if not _has_coolprop():
+        st.warning("These calculations need the CoolProp package (`conda install -c conda-forge coolprop`, then "
+                   "restart the app).")
+        return
+    t1, t2, t3 = st.tabs(["Density from homogenisation", "Uncertainty in one measurement",
+                          "Liquid and gas at room temperature"])
+    with t1:
+        _eos_microthermometry_t1()
+    with t2:
+        _eos_microthermometry_t2()
+    with t3:
+        _eos_microthermometry_t3()
+
+
+def _eos_microthermometry_t1():
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        df, sig = eos_data("e3", pd.DataFrame({"Sample": ["FI1"], "T_h_C": [-18.0], "homog_to": ["L"]}),
+                           ["Homog"])
+        if df is None or not len(df):
+            return
+        a, b, c = st.columns(3)
+        with a:
+            tcol = col_pick(df, "Homogenisation T column (°C)", ["homog", "t_h", "th", "temp"], f"e3_t_{sig}")
+        with b:
+            hcol = col_pick(df, "Homogenises to (L/V) column", ["homog_to", "to", "phase"], f"e3_h_{sig}",
+                            optional=True, numeric=False)
+        with c:
+            scol = col_pick(df, "Sample column", ["sample", "name", "id"], f"e3_s_{sig}", optional=True,
+                            numeric=False)
+        h_all = None
+        if hcol is None:
+            h_all = st.radio("All homogenise to", ["L", "V"], horizontal=True, key="e3_hall",
+                             format_func={"L": "Liquid", "V": "Vapour"}.get)
+    th = num_col(df, tcol)
+    ok = th.notna().to_numpy()
+    if not ok.any():
+        right.info("Enter homogenisation temperatures.")
+    else:
+        hom = (df[hcol].astype(str).str.strip().str.upper().str[0] if hcol is not None
+               else pd.Series([h_all] * len(df)))[ok].reset_index(drop=True)
+        sid = (df[scol].astype(str) if scol is not None else pd.Series([f"{i + 1}" for i in range(len(df))]))[ok]
+        try:
+            res, _, _ = call(pf.calculate_CO2_density_homog_T, T_h_C=th[ok].reset_index(drop=True),
+                             Sample_ID=sid.reset_index(drop=True), homog_to=hom, EOS="SW96")
+        except Exception as e:
+            right.error(f"Calculation failed: {type(e).__name__}: {e}")
+            res = None
+        if res is not None:
+            with right:
+                if len(res) == 1:
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Bulk density", f"{res['Bulk_gcm3'].iloc[0]:.4f} g/cm³")
+                    m2.metric("Liquid", f"{res['Liq_gcm3'].iloc[0]:.4f} g/cm³")
+                    m3.metric("Gas", f"{res['Gas_gcm3'].iloc[0]:.4f} g/cm³")
+                else:
+                    eos_chart(res.assign(homog_to=res["homog_to"].astype(str)), "T_h_C", "Bulk_gcm3",
+                              color="homog_to", xtitle="Homogenisation T (°C)", ytitle="Bulk density (g/cm³)",
+                              tooltip=["Sample_ID", alt.Tooltip("Bulk_gcm3:Q", format=".4f"), "homog_to"])
+                st.caption("Above 31 °C (the critical point) there is no liquid–vapour boundary. To get "
+                           "pressures and depths, copy the bulk densities into **Pressure and depth**.")
+                st.dataframe(res, hide_index=True)
+                st.download_button("Download (Excel)", to_excel({"Microthermometry": res}),
+                                   file_name="Microthermometry_densities.xlsx", key="e3_dl")
+
+
+def _eos_microthermometry_t2():
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        th1 = st.number_input("Homogenisation T (°C)", value=-30.0, step=0.5, key="e3m_t")
+        hto = st.radio("Homogenises to", ["L", "V"], horizontal=True, key="e3m_h",
+                       format_func={"L": "Liquid", "V": "Vapour"}.get)
+        a, b, c = st.columns(3)
+        err = a.number_input("± (°C)", value=0.3, min_value=0.0, step=0.1, key="e3m_e",
+                             help="E.g. the stage calibration, or how sure you are when the bubble vanished.")
+        dist = b.selectbox("Distribution", ["normal", "uniform"], key="e3m_d")
+        n = int(c.number_input("Simulations", value=1000, min_value=100, max_value=20000, step=100, key="e3m_n"))
+    try:
+        (av, allr), _, _ = call(pf.propagate_microthermometry_uncertainty, T_h_C=th1, Sample_ID="FI",
+                                error_T_h_C=err, N_dup=n, EOS="SW96", homog_to=hto, error_dist_T_h_C=dist,
+                                error_type_T_h_C="Abs")
+    except Exception as e:
+        right.error(f"Calculation failed: {type(e).__name__}: {e}")
+        return
+    with right:
+        st.dataframe(av, hide_index=True)
+        long = pd.concat([pd.DataFrame({"value": allr[c_], "quantity": lab}) for c_, lab in
+                          (("T_h_C", "Input T (°C)"), ("Liq_gcm3", "Liquid (g/cm³)"), ("Gas_gcm3", "Gas (g/cm³)"))])
+        st.altair_chart(alt.Chart(long).mark_bar().encode(
+            x=alt.X("value:Q", bin=alt.Bin(maxbins=30), title=None), y=alt.Y("count():Q", title="Simulations"),
+        ).properties(height=180, width=200).facet(column=alt.Column("quantity:N", title=None))
+            .resolve_scale(x="independent"), width="content")
+
+
+def _eos_microthermometry_t3():
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        lo, hi = st.slider("Temperature range (°C)", min_value=-50.0, max_value=31.0, value=(17.0, 28.0), step=0.5,
+                           key="e3r_rng")
+        t_one = st.number_input("Room temperature (°C)", value=20.0, step=0.5, key="e3r_t")
+    try:
+        temps = np.linspace(lo, hi, 50)
+        curve, _, _ = call(pf.calculate_CO2_density_homog_T, T_h_C=temps, EOS="SW96")
+        one, _, _ = call(pf.calculate_CO2_density_homog_T, T_h_C=t_one, EOS="SW96")
+    except Exception as e:
+        right.error(f"Calculation failed: {type(e).__name__}: {e}")
+        return
+    with left:
+        st.metric("Liquid", f"{one['Liq_gcm3'].iloc[0]:.3f} g/cm³")
+        st.metric("Gas", f"{one['Gas_gcm3'].iloc[0]:.3f} g/cm³")
+        st.caption("For a bubble denser than the critical density analysed at room temperature, the Raman only "
+                   "sees the gas (DeVitre et al. 2023, Volcanica).")
+    with right:
+        long = pd.concat([pd.DataFrame({"T (°C)": curve["T_h_C"], "Density (g/cm³)": curve[c_], "Phase": lab})
+                          for c_, lab in (("Liq_gcm3", "Liquid"), ("Gas_gcm3", "Gas"))])
+        st.altair_chart(alt.Chart(long).mark_line().encode(
+            x="T (°C):Q", y="Density (g/cm³):Q",
+            color=alt.Color("Phase:N", scale=alt.Scale(range=["#d62728", "#1f77b4"]),
+                            legend=alt.Legend(orient="top", title=None)),
+            tooltip=[alt.Tooltip("T (°C):Q", format=".1f"), alt.Tooltip("Density (g/cm³):Q", format=".4f")]
+        ).properties(height=320).interactive(), width="stretch")
+
+
+def _parse_list(text, default):
+    try:
+        vals = [float(v) for v in re.split(r"[,;\s]+", text.strip()) if v]
+        return vals or default
+    except ValueError:
+        st.error("Enter numbers separated by commas.")
+        return default
+
+
+def eos_ptd():
+    st.markdown("Pressure, temperature and CO₂ density are linked by the equation of state: from any two you can "
+                "calculate the third (Examples 5a and 5b). Results are shown for both equations of state.")
+    cp = _has_coolprop()
+    eos_list = ["SW96", "SP94"] if cp else ["SP94"]
+    st.subheader("Calculator")
+    what = st.radio("Calculate", ["Pressure", "Density", "Temperature"], horizontal=True, key="e4_what",
+                    format_func={"Pressure": "Pressure (from density and T)", "Density": "Density (from P and T)",
+                                 "Temperature": "Temperature (from density and P)"}.get)
+    c = st.columns(4)
+    rho = c[0].number_input("CO₂ density (g/cm³)", value=0.5, step=0.05, format="%.4f", key="e4_rho",
+                            disabled=what == "Density")
+    t_c = c[1].number_input("Temperature (°C)", value=1150.0, step=10.0, key="e4_t",
+                            disabled=what == "Temperature")
+    p = c[2].number_input("Pressure (kbar)", value=1.0, step=0.1, format="%.4f", key="e4_p",
+                          disabled=what == "Pressure")
+    cols = st.columns(len(eos_list) + 1)
+    for col, eos in zip(cols, eos_list):
+        try:
+            if what == "Pressure":
+                r, _, _ = call(pf.calculate_P_for_rho_T, CO2_dens_gcm3=rho, T_K=t_c + 273.15, EOS=eos)
+                col.metric(EOS_NAMES[eos], f"{float(r['P_kbar'].iloc[0]):.4f} kbar",
+                           help=f"{float(r['P_MPa'].iloc[0]):.2f} MPa")
+            elif what == "Density":
+                r, _, _ = call(pf.calculate_rho_for_P_T, P_kbar=p, T_K=t_c + 273.15, EOS=eos)
+                col.metric(EOS_NAMES[eos], f"{float(np.ravel(r)[0]):.4f} g/cm³")
+            else:
+                r, _, _ = call(pf.calculate_T_for_rho_P, CO2_dens_gcm3=rho, P_kbar=p, EOS=eos)
+                t_k = float(np.ravel(r)[0])
+                col.metric(EOS_NAMES[eos], f"{t_k - 273.15:.1f} °C", help=f"{t_k:.2f} K")
+        except Exception as e:
+            col.error(f"{eos}: {type(e).__name__}: {e}")
+    if not cp:
+        st.caption("Install CoolProp for Span & Wagner (1996).")
+
+    st.divider()
+    left, right = st.columns(2, gap="large")
+    with left:
+        st.subheader("Isochores (Example 5a)")
+        dens = _parse_list(st.text_input("CO₂ densities (g/cm³)", "0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1",
+                                         key="e4_iso_d"), [0.5])
+        tr = st.slider("Temperature range (°C)", 32, 2000, (34, 2000), key="e4_iso_t")
+        both = st.checkbox("Compare both equations of state (dashed: Sterner & Pitzer)", value=False,
+                           key="e4_iso_both", disabled=len(eos_list) < 2)
+        T = np.linspace(tr[0], tr[1], 80) + 273.15
+        rows = []
+        for e in (eos_list if both else eos_list[:1]):
+            for d in dens:
+                try:
+                    r, _, _ = call(pf.calculate_P_for_rho_T, CO2_dens_gcm3=d, T_K=pd.Series(T), EOS=e)
+                    rows.append(pd.DataFrame({"T (°C)": T - 273.15, "P (kbar)": np.asarray(r["P_kbar"], float),
+                                              "Density": f"{d:g}", "EOS": e}))
+                except Exception:
+                    pass
+        if rows:
+            iso = pd.concat(rows)
+            st.altair_chart(alt.Chart(iso).mark_line().encode(
+                x="T (°C):Q", y=alt.Y("P (kbar):Q"),
+                color=alt.Color("Density:N", sort=[f"{d:g}" for d in dens], scale=alt.Scale(scheme="plasma"),
+                                legend=alt.Legend(title="g/cm³", orient="right")),
+                strokeDash=alt.StrokeDash("EOS:N", legend=None),
+                tooltip=["Density", "EOS", alt.Tooltip("T (°C):Q", format=".0f"), alt.Tooltip("P (kbar):Q", format=".3f")]
+            ).properties(height=340).interactive(), width="stretch")
+    with right:
+        st.subheader("Density against pressure (Example 5b)")
+        temps = _parse_list(st.text_input("Temperatures (°C)", "1000, 1100, 1200, 1300", key="e4_dp_t"), [1200.0])
+        pr = st.slider("Pressure range (kbar)", 0.0, 30.0, (0.0, 20.0), step=0.5, key="e4_dp_p")
+        crho = st.number_input("Crustal density for the depth scale (kg/m³)", value=2700.0, step=50.0, key="e4_dp_rho")
+        Pk = np.linspace(max(pr[0], 0.001), pr[1], 120)
+        rows = []
+        for tc in temps:
+            try:
+                r, _, _ = call(pf.calculate_rho_for_P_T, P_kbar=pd.Series(Pk), T_K=tc + 273.15, EOS=eos_list[0])
+                rows.append(pd.DataFrame({"P (kbar)": Pk, "Depth (km)": 1e5 * Pk / (9.81 * crho),
+                                          "Density (g/cm³)": np.asarray(r, float), "T": f"{tc:g} °C"}))
+            except Exception:
+                pass
+        if rows:
+            dp = pd.concat(rows)
+            st.altair_chart(alt.Chart(dp).mark_line().encode(
+                x=alt.X("P (kbar):Q"), y=alt.Y("Density (g/cm³):Q"),
+                color=alt.Color("T:N", sort=[f"{t:g} °C" for t in temps], scale=alt.Scale(scheme="reds"),
+                                legend=alt.Legend(title=None, orient="top")),
+                tooltip=["T", alt.Tooltip("P (kbar):Q", format=".2f"), alt.Tooltip("Depth (km):Q", format=".1f"),
+                         alt.Tooltip("Density (g/cm³):Q", format=".3f")]
+            ).properties(height=340).interactive(), width="stretch")
+            st.caption(f"{EOS_NAMES[eos_list[0]]}. Depth at {crho:g} kg/m³: 1 kbar ≈ {1e5 / (9.81 * crho):.2f} km "
+                       "(shown when you hover).")
+
+
+def eos_h2o():
+    st.markdown("Fluids trapped in inclusions usually contain some H₂O as well as CO₂. If the H₂O is lost (or sits "
+                "as a film), the CO₂ density measured today underestimates the pressure. These use the H₂O–CO₂ "
+                "equation of state of Duan & Zhang (2006), as corrected by Yoshimura et al. (2023) (Example 5f).")
+    t1, t2, t3 = st.tabs(["Entrapment pressure with H₂O", "How much does H₂O matter?", "Properties of a mixed fluid"])
+    with t1:
+        _eos_h2o_t1()
+    with t2:
+        _eos_h2o_t2()
+    with t3:
+        _eos_h2o_t3()
+
+def _eos_h2o_t1():
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        df, sig = eos_data("e5", pd.DataFrame({"Sample": ["FI1"], "Density_g_cm3": [0.3]}),
+                           ["FI_TC", "FI_kilauea", "FI_temps", "FI_basic"])
+        if df is None or not len(df):
+            return
+        a, b = st.columns(2)
+        with a:
+            dcol = col_pick(df, "CO₂ density column (g/cm³)", ["dens"], f"e5_d_{sig}")
+        with b:
+            scol = col_pick(df, "Sample column", ["sample", "file", "name"], f"e5_s_{sig}", optional=True,
+                            numeric=False)
+        t_k, t_desc = temp_input(df, "e5_t", sig, default_C=1200.0)
+        hcol = _guess(df.columns, ["xh2o"])
+        how = st.radio("XH₂O", ["One value", "From a column", "From melt inclusions (iterate)"],
+                       index=1 if hcol else 0, horizontal=True, key=f"e5_xh_{sig}",
+                       help="Melt inclusions: fit XH₂O against saturation pressure, then iterate pressure and "
+                            "XH₂O for each fluid inclusion (Example 5f).")
+        xh, mi_fit = None, None
+        if how == "One value":
+            xh = st.number_input("XH₂O (molar)", value=0.1, min_value=0.0, max_value=1.0, step=0.01, key="e5_x1")
+        elif how == "From a column":
+            xh = num_col(df, col_pick(df, "XH₂O column", ["xh2o"], f"e5_xc_{sig}"))
+        else:
+            st.markdown("**Melt inclusions**: saturation pressure and XCO₂ (e.g. from VESIcal)")
+            mi, msig = eos_data("e5mi", eos_example("MI_XH2O").head(0), ["MI_XH2O"])
+            if mi is None or not len(mi):
+                st.info("Add melt inclusion data, or pick the example.")
+                return
+            a, b = st.columns(2)
+            with a:
+                pcol = col_pick(mi, "Saturation pressure column", ["sat p", "press", "p_"], f"e5_mp_{msig}")
+                punit = st.radio("Unit", ["bar", "MPa", "kbar"], horizontal=True, key=f"e5_mu_{msig}",
+                                 index=0 if "bar" in str(pcol).lower() and "kbar" not in str(pcol).lower() else 1)
+            with b:
+                xcol = col_pick(mi, "XCO₂ column (fluid, molar)", ["xco2"], f"e5_mx_{msig}")
+                deg = int(st.number_input("Polynomial degree", value=3, min_value=1, max_value=5, key="e5_deg"))
+            rng = st.slider("Fit melt inclusions between (MPa)", 0.0, 1000.0, (10.0, 100.0), step=5.0, key="e5_rng",
+                            help="The pressure range your fluid inclusions cover.")
+            mp = num_col(mi, pcol) * {"bar": 0.1, "MPa": 1.0, "kbar": 100.0}[punit]
+            mx = 1 - num_col(mi, xcol)
+            sel = mp.between(*rng) & mx.notna()
+            if sel.sum() <= deg:
+                st.error("Not enough melt inclusions in that pressure range for this polynomial.")
+                return
+            mi_fit = np.poly1d(np.polyfit(mp[sel], mx[sel], deg))
+            px = np.linspace(rng[0], rng[1], 100)
+            st.altair_chart(alt.layer(
+                alt.Chart(pd.DataFrame({"P (MPa)": mp[sel], "XH₂O": mx[sel]})).mark_point(color="#d62728", size=20)
+                .encode(x="P (MPa):Q", y="XH₂O:Q"),
+                alt.Chart(pd.DataFrame({"P (MPa)": px, "XH₂O": mi_fit(px)})).mark_line(color="black")
+                .encode(x="P (MPa):Q", y="XH₂O:Q")).properties(height=200), width="stretch")
+            n_it = int(st.number_input("Iterations", value=10, min_value=1, max_value=50, key="e5_it"))
+        t_amb = st.number_input("Room temperature (°C)", value=37.0, step=1.0, key="e5_amb",
+                                help="Temperature at which the density was measured (T_K_ambient in DiadFit).")
+        rho = num_col(df, dcol)
+        ok = (rho.notna() & t_k.notna()).to_numpy()
+        go = st.button(f"Calculate {int(ok.sum())} pressures", type="primary", key="e5_go", disabled=not ok.any())
+    if go:
+        r_ok, t_ok = rho[ok].reset_index(drop=True), t_k[ok].reset_index(drop=True)
+        try:
+            with right, st.spinner("Calculating (the mixed-fluid EOS is slow)..."):
+                if mi_fit is None:
+                    x_ok = xh[ok].reset_index(drop=True) if isinstance(xh, pd.Series) else xh
+                    res, _, _ = call(pf.calculate_entrapment_P_XH2O, XH2O=x_ok, CO2_dens_gcm3=r_ok, T_K=t_ok,
+                                     T_K_ambient=t_amb + 273.15)
+                else:
+                    res, _, _ = call(pf.calculate_entrapment_P_XH2O, XH2O=0, CO2_dens_gcm3=r_ok, T_K=t_ok,
+                                     T_K_ambient=t_amb + 273.15)
+                    P = res["P_kbar_mixCO2_DZ06_Hloss"] * 100
+                    bar = st.progress(0.0)
+                    for it in range(n_it):
+                        x_it = pd.Series(np.clip(mi_fit(P), 0, 0.99))
+                        res, _, _ = call(pf.calculate_entrapment_P_XH2O, XH2O=x_it, CO2_dens_gcm3=r_ok, T_K=t_ok,
+                                         T_K_ambient=t_amb + 273.15)
+                        P = res["P_kbar_mixCO2_DZ06_Hloss"] * 100
+                        bar.progress((it + 1) / n_it, text=f"Iteration {it + 1} of {n_it}")
+                    bar.empty()
+        except Exception as e:
+            right.error(f"Calculation failed: {type(e).__name__}: {e}")
+            return
+        sid = (df[scol].astype(str) if scol is not None else pd.Series([f"{i + 1}" for i in range(len(df))]))[ok]
+        res.insert(0, "Sample", sid.reset_index(drop=True))
+        ss.e5_res = (res, f"T: {t_desc}; XH₂O: {how.lower()}")
+    if "e5_res" not in ss:
+        right.info("Choose XH₂O, then calculate.")
+        return
+    res, desc = ss.e5_res
+    with right:
+        st.caption(desc)
+        if len(res) == 1:
+            m = st.columns(3)
+            m[0].metric("Pure CO₂ (SW96)", f"{res['P_kbar_pureCO2_SW96'].iloc[0]:.3f} kbar")
+            m[1].metric("With H₂O, H lost", f"{res['P_kbar_mixCO2_DZ06_Hloss'].iloc[0]:.3f} kbar")
+            m[2].metric("With H₂O, no H loss", f"{res['P_kbar_mixCO2_DZ06_no_Hloss'].iloc[0]:.3f} kbar")
+        else:
+            long = pd.concat([pd.DataFrame({"Sample": res["Sample"], "CO₂ density": res["CO2_dens_gcm3"],
+                                            "P (kbar)": res[c_], "Calculation": lab, "XH2O": res["XH2O"]})
+                              for c_, lab in (("P_kbar_pureCO2_DZ06", "Pure CO₂ (DZ06)"),
+                                              ("P_kbar_mixCO2_DZ06_Hloss", "With H₂O, H lost"),
+                                              ("P_kbar_mixCO2_DZ06_no_Hloss", "With H₂O, no H loss"))])
+            st.altair_chart(alt.Chart(long).mark_point(filled=True, size=45).encode(
+                x=alt.X("CO₂ density:Q", title="CO₂ density (g/cm³)"), y="P (kbar):Q",
+                color=alt.Color("Calculation:N", legend=alt.Legend(orient="top", title=None)),
+                tooltip=["Sample", "Calculation", alt.Tooltip("P (kbar):Q", format=".3f"),
+                         alt.Tooltip("XH2O:Q", format=".3f")]).properties(height=320).interactive(),
+                width="stretch")
+            ratio = res["P Mix_Hloss/P Pure DZ06"]
+            st.caption(f"With H loss, pressures are {100 * (ratio.min() - 1):.0f}–{100 * (ratio.max() - 1):.0f}% "
+                       "higher than for pure CO₂.")
+        st.dataframe(res, hide_index=True)
+        st.download_button("Download (Excel)", to_excel({"Entrapment_P_XH2O": res}),
+                           file_name="FI_pressure_XH2O.xlsx", key="e5_dl")
+
+
+def _eos_h2o_t2():
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        dens = _parse_list(st.text_input("CO₂ densities (g/cm³)", "0.1, 0.2, 0.3, 0.5, 0.7, 0.9, 1.1", key="e5s_d"),
+                           [0.3])
+        xmax = st.number_input("Highest XH₂O", value=0.2, min_value=0.01, max_value=0.9, step=0.05, key="e5s_x")
+        tc = st.number_input("Temperature (°C)", value=1200.0, step=10.0, key="e5s_t")
+        go2 = st.button("Calculate", type="primary", key="e5s_go")
+    if go2:
+        X = np.linspace(0.0001, xmax, 25)
+        rows = []
+        with right, st.spinner("Calculating..."):
+            for d in dens:
+                try:
+                    r, _, _ = call(pf.calculate_entrapment_P_XH2O, XH2O=pd.Series(X), CO2_dens_gcm3=d,
+                                   T_K=tc + 273.15)
+                    rows.append(pd.DataFrame({"XH2O": X, "ratio": np.asarray(r["P Mix_Hloss/P Pure DZ06"], float),
+                                              "Density": f"{d:g}"}))
+                except Exception as e:
+                    st.warning(f"{d:g} g/cm³: {type(e).__name__}: {e}")
+        ss.e5s_res = (pd.concat(rows) if rows else pd.DataFrame(), dens, tc)
+    if "e5s_res" in ss and len(ss.e5s_res[0]):
+        sens, dens_done, tc_done = ss.e5s_res
+        with right:
+            st.altair_chart(alt.Chart(sens).mark_line().encode(
+                x=alt.X("XH2O:Q", title="XH₂O (molar)"),
+                y=alt.Y("ratio:Q", title="P mixed EOS / P pure EOS", scale=alt.Scale(zero=False)),
+                color=alt.Color("Density:N", sort=[f"{d:g}" for d in dens_done], scale=alt.Scale(scheme="plasma"),
+                                legend=alt.Legend(title="g/cm³")),
+                tooltip=["Density", alt.Tooltip("XH2O:Q", format=".3f"), alt.Tooltip("ratio:Q", format=".3f")]
+            ).properties(height=340).interactive(), width="stretch")
+            st.caption(f"At {tc_done:g} °C, assuming H is lost from the inclusion.")
+    elif not go2:
+        right.info("Choose densities and click Calculate.")
+
+
+def _eos_h2o_t3():
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        st.markdown("Molar volume, density, compressibility, fugacities and activities of an H₂O–CO₂ fluid at "
+                    "known P, T and XH₂O, e.g. for experiments or melt inclusion vapour bubbles.")
+        df, sig = eos_data("e6", pd.DataFrame({"Experiment": ["test"], "P_kbar": [3.0], "T_K": [1400.0],
+                                               "XH2O": [0.2]}), ["ExpCond"])
+        if df is None or not len(df):
+            return
+        a, b, c = st.columns(3)
+        with a:
+            pcol = col_pick(df, "Pressure column (kbar)", ["p_kbar", "press", "p"], f"e6_p_{sig}")
+        with b:
+            xcol = col_pick(df, "XH₂O column", ["xh2o"], f"e6_x_{sig}")
+        with c:
+            scol = col_pick(df, "Name column", ["exp", "sample", "name"], f"e6_s_{sig}", optional=True,
+                            numeric=False)
+        t_k, _ = temp_input(df, "e6_t", sig, default_C=1200.0, label="Temperature")
+    P, X = num_col(df, pcol), num_col(df, xcol)
+    ok = (P.notna() & X.notna() & t_k.notna()).to_numpy()
+    if not ok.any():
+        right.info("Enter P, T and XH₂O.")
+        return
+    try:
+        with right, st.spinner("Calculating..."):
+            res, _, _ = call(pf.calc_prop_knownP_EOS_DZ2006, P_kbar=P[ok].reset_index(drop=True),
+                             T_K=t_k[ok].reset_index(drop=True), XH2O=X[ok].reset_index(drop=True))
+    except Exception as e:
+        right.error(f"Calculation failed: {type(e).__name__}: {e}")
+        return
+    if scol is not None:
+        res.insert(0, str(scol), df[scol][ok].astype(str).to_numpy())
+    with right:
+        if len(res) == 1:
+            m = st.columns(3)
+            m[0].metric("Density", f"{res['Density (g/cm3)'].iloc[0]:.4f} g/cm³")
+            m[1].metric("Molar volume", f"{res['Molar Volume (cm3/mol)'].iloc[0]:.2f} cm³/mol")
+            m[2].metric("Compressibility", f"{res['Compressability_factor'].iloc[0]:.3f}")
+        st.dataframe(res, hide_index=True)
+        st.download_button("Download (Excel)", to_excel({"Mixed_fluid": res}), file_name="H2O_CO2_properties.xlsx",
+                           key="e6_dl")
+
+
 # %% ----------------------------------------------------------------
 # layout
+
+def _open_tool(name):
+    ss.tool = name
+
+
+def _close_tool():
+    ss.tool = None
+
 
 with st.sidebar:
     st.title("DiadFit")
     st.caption("Fermi diad fitting for WITEC Raman spectra")
-    _clean_radio_state("page", STEPS)
-    page = _clean_choice(st.radio("Step", STEPS, format_func=lambda p: f"{p} ✓" if done(p) else p, key="page"),
-                         STEPS)
+    mode = st.radio("Mode", ["Full workflow", QUICK], key="mode", horizontal=True, on_change=_close_tool,
+                    help="Quick peak fitting: approximate densities with one set of fit settings and an average Ne "
+                         "correction factor, without Ne line or metadata files.")
+    if mode == QUICK:
+        _clean_radio_state("qpage", QUICK_STEPS)
+        page = _clean_choice(st.radio("Step", QUICK_STEPS, key="qpage", on_change=_close_tool,
+                                      format_func=lambda p: f"{p} ✓" if (done(p) if p == "Data" else "q_final" in ss)
+                                      else p), QUICK_STEPS)
+    else:
+        _clean_radio_state("page", STEPS)
+        page = _clean_choice(st.radio("Step", STEPS, format_func=lambda p: f"{p} ✓" if done(p) else p, key="page",
+                                      on_change=_close_tool),
+                             STEPS)
+    st.divider()
+    st.markdown("**Tools**")
+    on_eos = ss.get("tool") == "eos"
+    st.button("EOS calculations", key="tool_eos", width="stretch", type="primary" if on_eos else "secondary",
+              on_click=_open_tool, args=("eos",),
+              help="CO₂ density → pressure → depth, Monte Carlo uncertainty, microthermometry and H₂O–CO₂ fluids.")
+    if on_eos:
+        st.caption("Click a step above to go back to fitting.")
     st.divider()
     st.markdown("[Documentation](https://diadfit.readthedocs.io) · [GitHub](https://github.com/PennyWieser/DiadFit)")
     st.caption(f"DiadFit v{pf.__version__}. Please cite DiadFit (reference in the documentation) and the densimeter "
@@ -1768,5 +3458,8 @@ with st.sidebar:
 st.caption(f"DiadFit **v{pf.__version__}** · loaded from `{os.path.dirname(pf.__file__)}` · "
            f"Ne fit figures saved to disk: {'no' if NE_FIT_EXTRA else 'yes (older DiadFit, slower)'}")
 
-{STEPS[0]: page_data, STEPS[1]: page_neon, STEPS[2]: page_classify, STEPS[3]: page_fit, STEPS[4]: page_secondary,
- STEP_COMBINE: page_combine}[page]()
+if ss.get("tool") == "eos":
+    page_eos()
+else:
+    {STEPS[0]: page_data, STEPS[1]: page_neon, STEPS[2]: page_classify, STEPS[3]: page_fit,
+     STEPS[4]: page_secondary, STEP_COMBINE: page_combine, QUICK: page_quick}[page]()

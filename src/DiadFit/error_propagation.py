@@ -811,7 +811,7 @@ neg_values=True,
         if error_dist_T_K=='normal' and error_type_T_K == 'Perc':
             ax1.set_title('Input distribution Temp: Normally-distributed, 1σ =' +str(error_T_K_plot) + '%')
         
-        if df_1_step['error_T_K'][0]!=0:
+        if df_1_step['error_T_K'].iloc[0]!=0:
             ax1.hist(df_1_sample['MC_T_K'], color='red',  ec='k')
         else:
             ax1.plot([0, 0], [0, N_dup], '-r')
@@ -821,7 +821,7 @@ neg_values=True,
             ax2.set_title('Input distribution CO$_2$ density: Normally-distributed, 1σ =' +str(error_CO2_dens_plot) + ' g/cm$^{3}$')
         if error_dist_CO2_dens=='normal' and error_type_CO2_dens == 'Perc':
             ax2.set_title('Input distribution CO$_2$ density: Normally-distributed, 1σ =' +str(error_CO2_dens_plot) + '%')
-        if df_1_step['error_CO2_dens_gcm3'][0]!=0:
+        if df_1_step['error_CO2_dens_gcm3'].iloc[0]!=0:
             ax2.hist(df_1_sample['MC_CO2_dens_gcm3'], facecolor='white',  ec='k')
         else:
             ax2.plot([0, 0], [0, N_dup], '-r')
@@ -832,7 +832,7 @@ neg_values=True,
             ax3.set_title('Input Distribution Crustal density: Normally-distributed, 1σ =' +str(error_crust_dens_plot) + 'kg/m$^{3}$')
         if error_dist_crust_dens=='normal' and error_type_crust_dens == 'Perc':
             ax3.set_title('Input distribution crustal density: Normally-distributed, 1σ =' +str(error_crust_dens_plot) + '%')
-        if model is None and df_1_step['error_crust_dens_kgm3'][0]!=0:
+        if model is None and df_1_step['error_crust_dens_kgm3'].iloc[0]!=0:
             ax3.hist(df_1_sample['MC_crust_dens_kgm3'], facecolor='white',  ec='k')
         else:
             ax3.plot([0, 0], [0, N_dup], '-r')
@@ -843,7 +843,7 @@ neg_values=True,
             ax4.set_title('Input Distribution XH2O: Normally-distributed, 1σ =' +str(error_XH2O_plot) + 'molar prop')
         if error_dist_XH2O=='normal' and error_type_XH2O == 'Perc':
             ax4.set_title('Input distribution XH2O: Normally-distributed, 1σ =' +str(error_XH2O_plot) + '%')
-        if XH2O is not None and df_1_step['error_XH2O'][0]!=0:
+        if XH2O is not None and df_1_step['error_XH2O'].iloc[0]!=0:
             ax4.hist(df_1_sample['MC_XH2O'], facecolor='white',  ec='k')
         else:
             ax4.plot([0, 0], [0, N_dup], '-r')
