@@ -2058,6 +2058,8 @@ def quick_results(final):
 # and mixed H2O-CO2 fluids. Opened from the button near the documentation link in the sidebar.
 
 EOS_NAMES = {"SW96": "Span & Wagner (1996)", "SP94": "Sterner & Pitzer (1994)"}
+DZ06 = "DZ06"
+DZ06_NAME = "Duan & Zhang (2006), H₂O–CO₂"
 CRUST_MODELS = {
     "Constant density": None,
     "Two-step": "two-step",
@@ -2670,15 +2672,30 @@ def temp_input(df, key, sig, default_C=1150.0, label="Entrapment temperature"):
     return (t + 273.15 if unit == "°C" else t), f"column {col} ({unit})"
 
 
-def eos_choice(key, label="CO₂ equation of state"):
+def eos_choice(key, label="Equation of state", mixed=False):
+    """Pick an EOS. mixed=True also offers the H₂O–CO₂ EOS of Duan & Zhang (2006)."""
     cp = _has_coolprop()
-    eos = st.radio(label, list(EOS_NAMES), format_func=EOS_NAMES.get, index=0 if cp else 1, horizontal=True,
-                   key=key)
-    if eos == "SW96" and not cp:
-        st.warning("Span & Wagner (1996) needs the CoolProp package (`conda install -c conda-forge coolprop`, "
-                   "then restart the app). Use Sterner & Pitzer (1994) instead.")
+    opts = list(EOS_NAMES) + ([DZ06] if mixed else [])
+    eos = st.radio(label, opts, format_func=lambda e: EOS_NAMES.get(e, DZ06_NAME), index=0 if cp else 1,
+                   horizontal=True, key=key,
+                   help="Span & Wagner and Sterner & Pitzer are for pure CO₂. Duan & Zhang (2006) is for an H₂O–CO₂ "
+                        "fluid: the pressure is calculated for the fluid as trapped, before any H₂O was lost."
+                   if mixed else None)
+    if eos in ("SW96", DZ06) and not cp:
+        st.warning(f"{EOS_NAMES.get(eos, DZ06_NAME)} needs the CoolProp package (`conda install -c conda-forge "
+                   "coolprop`, then restart the app). Use Sterner & Pitzer (1994) instead.")
         st.stop()
     return eos
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def dz06_pressure(rho, t_k, xh2o, t_amb_k, hloss):
+    """Entrapment pressure (kbar) of an H₂O–CO₂ fluid (Duan & Zhang 2006) for each inclusion. Cached: it is slow."""
+    res, _, _ = call(pf.calculate_entrapment_P_XH2O, XH2O=pd.Series(xh2o, dtype=float),
+                     CO2_dens_gcm3=pd.Series(rho, dtype=float), T_K=pd.Series(t_k, dtype=float),
+                     T_K_ambient=t_amb_k)
+    col = "P_kbar_mixCO2_DZ06_Hloss" if hloss else "P_kbar_mixCO2_DZ06_no_Hloss"
+    return np.asarray(res[col], float), np.asarray(res["P_kbar_pureCO2_DZ06"], float)
 
 
 def crust_input(key, mc=False):
@@ -2743,23 +2760,27 @@ def _safe_name(s):
     return re.sub(r"[^A-Za-z0-9]+", "_", str(s)).strip("_") or "results"
 
 
-def page_eos():
-    st.header("EOS calculations")
-    st.markdown("Convert CO₂ densities to pressures and depths, propagate uncertainties, work up microthermometry, "
-                "and correct for H₂O in the fluid, using the equations of state in DiadFit (Examples 5a–5f). "
-                "This works on its own; you don't need to load spectra. Use any step in the sidebar to go back.")
-    tabs = st.tabs(["Pressure and depth", "Uncertainty (Monte Carlo)", "Microthermometry",
-                    "P, T and density", "H₂O–CO₂ fluids"])
-    with tabs[0]:
-        eos_pressure_depth()
-    with tabs[1]:
-        eos_monte_carlo()
-    with tabs[2]:
-        eos_microthermometry()
-    with tabs[3]:
-        eos_ptd()
-    with tabs[4]:
-        eos_h2o()
+EOS_PAGES = {
+    "Calculating pressure and depth for FI": "eos_pressure_depth",
+    "Propagating uncertainty": "eos_monte_carlo",
+    "Microthermometry": "eos_microthermometry",
+    "Visualizing CO₂ EOS": "eos_ptd",
+    "H₂O–CO₂ fluids": "eos_h2o",
+}
+
+
+def page_eos(name):
+    st.header(name)
+    st.caption("EOS calculations with DiadFit (Examples 5a–5f). These work on their own; you don't need to load "
+               "spectra.")
+    globals()[EOS_PAGES[name]]()
+
+
+def page_bub(name):
+    st.header(name)
+    st.caption("Vapour bubble calculations with DiadFit (Example 8a). These work on their own; you don't need to "
+               "load spectra.")
+    globals()[BUB_PAGES[name]]()
 
 
 def eos_pressure_depth():
@@ -2778,16 +2799,40 @@ def eos_pressure_depth():
             scol = col_pick(df, "Sample name column", ["sample", "file", "name", "id"], f"e1_s_{sig}",
                             optional=True, numeric=False)
         t_k, t_desc = temp_input(df, "e1_t", sig)
-        eos = eos_choice("e1_eos")
+        eos = eos_choice("e1_eos", mixed=True)
+        xh = None
+        if eos == DZ06:
+            hcol = _guess(df.columns, ["xh2o"])
+            how = st.radio("XH₂O (molar, in the fluid when trapped)", ["One value", "From a column"],
+                           index=1 if hcol else 0, horizontal=True, key=f"e1_xh_how_{sig}")
+            if how == "One value":
+                xh = pd.Series(st.number_input("XH₂O", value=0.1, min_value=0.0, max_value=0.99, step=0.01,
+                                               key="e1_xh"), index=range(len(df)), dtype=float)
+                x_desc = f"XH₂O {xh.iloc[0]:g}"
+            else:
+                xc = col_pick(df, "XH₂O column", ["xh2o"], f"e1_xhc_{sig}")
+                xh, x_desc = num_col(df, xc), f"XH₂O from column {xc}"
+            a, b = st.columns([1.4, 1])
+            hloss = a.radio("The H₂O was", ["Lost from the inclusion", "Kept (as a film)"], key="e1_hloss",
+                            help="Lost: the measured CO₂ density is all that is left, so the bulk density is "
+                                 "recalculated with the H₂O added back. Kept: H₂O is still in the inclusion as a "
+                                 "film on the walls (Hansteen & Klügel 2008; Example 5f).") == "Lost from the inclusion"
+            t_amb = b.number_input("Room temperature (°C)", value=37.0, step=1.0, key="e1_amb",
+                                   help="Temperature at which the CO₂ density was measured.")
         crust, c_desc = crust_input("e1_c")
     rho = num_col(df, dcol)
-    ok = rho.notna() & t_k.notna()
+    ok = rho.notna() & t_k.notna() & (xh.notna() if xh is not None else True)
     if not ok.any():
-        right.info("Enter at least one density and temperature.")
+        right.info("Enter at least one density and temperature" + (" and XH₂O." if xh is not None else "."))
         return
     try:
-        P, _, _ = call(pf.calculate_P_for_rho_T, CO2_dens_gcm3=rho[ok].reset_index(drop=True),
-                       T_K=t_k[ok].reset_index(drop=True), EOS=eos)
+        if eos == DZ06:
+            with right, st.spinner("Calculating with the H₂O–CO₂ EOS (slow for many inclusions)..."):
+                p_mix, p_pure = dz06_pressure(tuple(rho[ok]), tuple(t_k[ok]), tuple(xh[ok]), t_amb + 273.15, hloss)
+            P = pd.DataFrame({"P_kbar": p_mix, "P_MPa": 100 * p_mix})
+        else:
+            P, _, _ = call(pf.calculate_P_for_rho_T, CO2_dens_gcm3=rho[ok].reset_index(drop=True),
+                           T_K=t_k[ok].reset_index(drop=True), EOS=eos)
         D, _, _ = call(pf.convert_pressure_to_depth, P_kbar=P["P_kbar"], **crust)
     except Exception as e:
         right.error(f"Calculation failed: {type(e).__name__}: {e}")
@@ -2797,6 +2842,10 @@ def eos_pressure_depth():
                         "CO2_dens_gcm3": rho[ok].to_numpy(), "T_C": t_k[ok].to_numpy() - 273.15,
                         "P_kbar": np.asarray(P["P_kbar"], float), "P_MPa": np.asarray(P["P_MPa"], float),
                         "Depth_km": np.asarray(D, float)})
+    if eos == DZ06:
+        out.insert(3, "XH2O", xh[ok].to_numpy())
+        out["P_kbar_pure_CO2_DZ06"] = p_pure
+        out["P_mixed/P_pure"] = out["P_kbar"] / out["P_kbar_pure_CO2_DZ06"]
     extra = [c for c in src.columns if c not in (dcol, scol)]
     out = pd.concat([out, src[extra].add_prefix("in: ")], axis=1)
     with right:
@@ -2824,7 +2873,12 @@ def eos_pressure_depth():
         if out["Depth_km"].isna().any():
             st.caption(f"{int(out['Depth_km'].isna().sum())} pressures are outside the range of the crustal "
                        "density model, so they have no depth.")
-        st.caption(f"{EOS_NAMES[eos]}; temperature: {t_desc}; crust: {c_desc}.")
+        eos_desc = (f"{DZ06_NAME}, {x_desc}, H₂O {'lost' if hloss else 'kept'}" if eos == DZ06 else EOS_NAMES[eos])
+        st.caption(f"{eos_desc}; temperature: {t_desc}; crust: {c_desc}.")
+        if eos == DZ06:
+            r_ = out["P_mixed/P_pure"]
+            st.caption(f"Pressures are {100 * (r_.min() - 1):.0f}–{100 * (r_.max() - 1):.0f}% higher than for "
+                       "pure CO₂ with the same EOS (column P_kbar_pure_CO2_DZ06).")
         st.dataframe(out, hide_index=True)
         st.download_button("Download (Excel)", to_excel({"Pressure_depth": out}), file_name="FI_pressure_depth.xlsx",
                            key="e1_dl")
@@ -2855,12 +2909,12 @@ def eos_pressure_depth():
                            "the one above (or 2700 kg/m³).")
 
 
-def _err_input(label, key, default, unit, pct_ok=True, dist_default="normal"):
+def _err_input(label, key, default, unit, pct_ok=True, dist_default="normal", type_default="Abs"):
     """± uncertainty: (value, 'Abs' or 'Perc', 'normal' or 'uniform')."""
     a, b, c = st.columns([1.2, 1, 1])
     v = a.number_input(f"± {label}", value=float(default), min_value=0.0, key=key + "_v", format="%.4g")
     t = b.selectbox("As", ["Abs", "Perc"], format_func={"Abs": unit, "Perc": "%"}.get, key=key + "_t",
-                    disabled=not pct_ok)
+                    disabled=not pct_ok, index=1 if type_default == "Perc" else 0)
     d = c.selectbox("Distribution", ["normal", "uniform"], index=0 if dist_default == "normal" else 1, key=key + "_d")
     return v, t, d
 
@@ -3415,41 +3469,353 @@ def _eos_h2o_t3():
                            key="e6_dl")
 
 
+_EOS_EXAMPLES_CSV.update({
+    "MI_Kilauea": """\
+sample,Melt_dens,Melt_dens_err,Vol_%,CO2_dens_gcm3,CO2_dens_gcm3_std_Dev,CO2_Liq_meas,H2O_Liq_meas,PEC_amount
+LL8_613b,2.72838,0.0818513,2.72342,0.0219765,0.000661755,28.9793,0.240274,16.6
+LL8_615,2.70575,0.0811724,4.25414,0.0229125,0.00600328,37.4952,0.238325,30.59
+LL8_617_a,2.71694,0.0815081,3.99623,0.0290497,0.000520617,41.3023,0.23559,30.02
+LL8_623_b,2.72843,0.0818528,5.11012,0.0522248,0.0095786,23.8372,0.216237,26.68
+LL8_626,2.71456,0.0814368,5.64521,0.0299964,0.00896348,5.66059,0.228748,27.81
+LL8_404_a,2.72421,0.0817264,4.44581,0.0356787,0.00850623,42.8681,0.228331,28.09
+LL8_404_b,2.71756,0.0815269,4.66199,0.0355175,0.00409542,40.9891,0.231476,28.95
+LL8_610,2.72413,0.081724,4.85425,0.0574888,0.00595885,128.042,0.222556,29.96
+LL8_612_a,2.76951,0.0830853,2.48725,0.0689063,0.00805538,65.9511,0.236802,6.21
+LL8_613_a,2.73434,0.0820302,4.0635,4.348e-05,0.00449382,45.8778,0.230183,21.59
+LL8_617_b,2.70809,0.0812427,5.76386,0.0352777,0.00294095,18.2123,0.231093,31.49
+LL8_624,2.72474,0.0817422,5.38416,0.0232989,0.00204806,54.5407,0.232717,23.17
+LL8_630,2.7,0.081,3.71335,0.0689592,0.0203719,47.2053,0.232039,30.73
+LL8_631a,2.75436,0.0826308,2.01065,0.0291704,0.0324617,121.338,0.225914,17.13
+LL8_616_b,2.69946,0.0809837,6.26498,0.0350903,0.00797595,30.5127,0.240011,29.31
+LL8_202_c,2.72102,0.0816305,4.91869,0.0200347,0.00176468,16.5961,0.237103,29.89
+LL8_243_b,2.70732,0.0812195,4.30133,0.0266866,0.00781526,27.2092,0.226811,31.21
+LL8_156,2.69365,0.0808095,4.88829,0.0399828,0.00518161,29.9893,0.254953,32.68
+LL8_406,2.75923,0.0827769,2.47873,0.0336487,0.000158683,77.5172,0.228949,17.29
+LL8_302,2.72283,0.0816849,4.50855,0.0514205,0.00265075,64.4428,0.212062,28
+LL8_611,2.71478,0.0814434,4.15631,0.0417314,0.00435705,35.3943,0.232565,27.38
+LL8_616_a,2.71099,0.0813297,4.07417,0.0384565,0.0051231,38.8708,0.233854,28.15
+LL8_606,2.72793,0.0818378,5.74192,0.0315052,0.0110353,44.4156,0.230557,21.8
+LL8_426,2.71713,0.0815138,6.35505,0.0274723,0.0113086,36.9443,0.220603,26.35
+LL8_401,2.71494,0.0814482,5.70726,0.0331098,0.00340425,32.559,0.230367,28.39
+LL8_400_a,2.72529,0.0817587,4.96487,0.0423563,0.00258115,41.6601,0.223382,27.38
+LL8_280,2.72375,0.0817125,4.36207,0.0543268,0.0125976,34.9179,0.226633,21.86
+LL8_300R,2.74934,0.0824801,6.00991,0.0135331,0.00698503,44.7026,0.245668,18.39
+LL8_232,2.72428,0.0817283,5.81081,0.0308047,0.00492855,26.1936,0.238122,18.21
+LL4_B,2.73856,0.0821569,1.65414,0.0501255,0.0028307,125.945,0.294431,11.88
+LL4_25_A,2.70773,0.081232,4.25545,0.0457449,0.00910796,48.2176,0.293621,21.36
+LL4_25_B,2.71362,0.0814087,7.56624,0.0504217,0.00945458,85.7141,0.293006,24.82
+LL4_2,2.72931,0.0818794,3.2526,0.0392454,0.0078393,61.8307,0.316317,8.11
+LL4_3,2.72076,0.0816228,3.77426,0.0472756,0.00495934,43.7682,0.277988,25.42
+LL4_12,2.70531,0.0811592,5.87702,0.0431837,0.00921802,48.8168,0.290317,30.05
+LL4_10,2.72756,0.0818268,5.03887,0.0359125,0.00263645,45.5102,0.286092,23.99
+LL4_9,2.73896,0.0821689,2.24104,0.0668362,0.00434568,98.1892,0.31064,9.74
+LL4_8,2.70177,0.0810532,4.09581,0.0539522,0.00524285,51.352,0.280436,29.41
+LL4_23,2.72915,0.0818745,4.94546,0.040321,0.00261006,25.7044,0.286224,15.18
+LL4_39c,2.77011,0.0831032,1.33993,0.0154706,0.00392585,113.246,0.294845,1.76
+LL4_18b,2.7029,0.0810869,4.95631,0.037265,0.0118504,51.1209,0.270172,30.46
+LL7_115_A,2.73136,0.0819409,3.87085,0.0204029,0.00438833,42.1326,0.232941,24.6
+LL7_115_B,2.71799,0.0815396,4.8766,0.0230982,0.0117521,48.4538,0.234624,23.57
+LL7_114,2.72834,0.0818503,5.16226,0.0330594,0.00240701,33.6507,0.218062,24.91
+LL7_111_A,2.71162,0.0813486,5.7588,0.0350412,0.00448363,58.2096,0.231974,27.74
+LL7_108,2.74807,0.082442,2.79957,0.0252257,0.0101657,18.5098,0.222506,13.75
+LL7_203,2.72992,0.0818976,6.67321,0.0242843,0.00577436,74.8493,0.230676,25.36
+LL7_248,2.72146,0.0816439,4.3257,0.0283407,0.0152739,47.7057,0.224735,24.16
+LL7_287,2.74725,0.0824176,2.96569,0.0151786,0.00999618,48.8175,0.21606,14.55
+LL7_290_C,2.72546,0.0817638,4.10369,0.0152827,0.00700866,32.5602,0.227264,21.67
+LL7_290_B,2.73696,0.0821087,3.22593,0.0333245,0.00393107,25.8779,0.227243,18.94
+LL7_111_B,2.71169,0.0813507,5.0616,0.0511482,0.00587234,56.8631,0.250219,27.8
+LL4_13,2.77896,0.0833689,3.90156,0.0911113,0.00356129,192.766,0.284626,4.77
+LL4_39a,2.76498,0.0829493,2.35021,-0.000706741,0.00788377,133.231,0.290326,3.17
+LL7_116,2.72988,0.0818965,6.456,0.0295622,0.013747,49.7694,0.191784,21.7
+LL7_282,2.71825,0.0815474,5.49378,0.0381476,0.0114967,57.0859,0.220879,28.17
+""",
+    "MI_noZ": """\
+SampleID,Melt_x_um,Melt_y_um,VB_x_um,VB_y_um,CO2_dens_gcm3,err_CO2_dens_gcm3,melt_dens_kgm3,err_melt_dens_kgm3
+Test_melt_1,50,33,10,15,0.03,0.01,2601,130.05
+Test_melt_2,40,42,5,5,0.04,0.02,2603,130.15
+Test_melt_3,30,50,6,5,0.05,0.01,2700,135
+Test_melt_4,20,30,3,2.5,0.036,0.02,2606,130.3
+Test_melt_5,100,21,11,12,0.042,0.015,2704,135.2
+""",
+})
+
+# %% ----------------------------------------------------------------
+# CO2 in melt inclusion vapour bubbles (Example 8a): the CO2 a bubble holds, as ppm of the melt, with Monte Carlo
+# uncertainty from the bubble volume (vol% or x-y-z dimensions), bubble density and melt density.
+
+EOS_EXAMPLE_LABELS.update({
+    "MI_Kilauea": "Kīlauea 2018, Wieser et al. (2021): bubble vol% (Example 8a)",
+    "MI_noZ": "Test inclusions with x and y dimensions only (Example 8a)",
+})
+BUB_PAGES = {"CO₂ in vapour bubbles": "bub_co2"}
+
+
+def _num_or_col(df, label, key, sig, default, words, unit, help=None):
+    """One value for all inclusions, or a column. Returns (Series, description)."""
+    has = _guess(df.columns, words) is not None
+    how = st.radio(label, ["From a column", "One value"], index=0 if has else 1, horizontal=True,
+                   key=f"{key}_how_{sig}", help=help)
+    if how == "One value":
+        v = st.number_input(f"{label} ({unit})", value=float(default), key=key + "_v", format="%.5g")
+        return pd.Series(v, index=range(len(df)), dtype=float), f"{v:g} {unit}"
+    col = col_pick(df, f"{label} column", words, f"{key}_c_{sig}")
+    return num_col(df, col), f"column {col}"
+
+
+def bub_co2():
+    st.markdown("How much CO₂ the vapour bubble holds, as ppm of the melt, to add back to the CO₂ measured in the "
+                "glass. CO₂ (ppm) = 10⁴ × bubble vol% × bubble CO₂ density (g/cm³) / melt density (g/cm³). "
+                "Uncertainties in bubble volume, bubble density (e.g. from repeated Raman analyses) and melt density "
+                "(e.g. from DensityX) are propagated by Monte Carlo (Example 8a).")
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        df, sig = eos_data("b1", pd.DataFrame({"Sample": ["MI1"], "Vol_%": [5.0], "CO2_dens_gcm3": [0.02],
+                                               "Melt_dens_kgm3": [2700.0]}), ["MI_Kilauea", "MI_noZ"])
+        if df is None or not len(df):
+            return
+        scol = col_pick(df, "Sample name column", ["sample", "name", "id"], f"b1_s_{sig}", optional=True,
+                        numeric=False)
+
+        st.markdown("**Bubble volume**")
+        has_dims = _guess(df.columns, ["vb_x", "bub_x", "bubble_x"]) is not None
+        vmode = st.radio("Bubble volume from", ["Bubble vol%", "Measured dimensions"], index=1 if has_dims else 0,
+                         horizontal=True, key=f"b1_vmode_{sig}",
+                         help="Dimensions are diameters of the inclusion and bubble, treated as ellipsoids.")
+        kw = {}
+        if vmode == "Bubble vol%":
+            vol = num_col(df, col_pick(df, "Bubble vol% column", ["vol_%", "vol%", "vol"], f"b1_vol_{sig}"))
+            eV = _err_input("bubble vol%", "b1_eV", 40, "vol%", type_default="Perc")
+            st.caption("Optical estimates of bubble volume are typically uncertain by 30–50% (Example 8a).")
+            if st.checkbox("Use a column for the vol% error instead", key="b1_eVc"):
+                eV = (num_col(df, col_pick(df, "vol% error column", ["err", "vol"], f"b1_eVcol_{sig}")),) + eV[1:]
+            kw.update(vol_perc_bub=vol, error_vol_perc_bub=eV[0], error_type_vol_perc_bub=eV[1],
+                      error_dist_vol_perc_bub=eV[2])
+            v_desc = "bubble vol%"
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                mx = num_col(df, col_pick(df, "Inclusion x (µm)", ["melt_x", "mi_x"], f"b1_mx_{sig}"))
+                my = num_col(df, col_pick(df, "Inclusion y (µm)", ["melt_y", "mi_y"], f"b1_my_{sig}"))
+                mzc = col_pick(df, "Inclusion z (µm)", ["melt_z", "mi_z"], f"b1_mz_{sig}", optional=True)
+            with c2:
+                bx = num_col(df, col_pick(df, "Bubble x (µm)", ["vb_x", "bub_x"], f"b1_bx_{sig}"))
+                by = num_col(df, col_pick(df, "Bubble y (µm)", ["vb_y", "bub_y"], f"b1_by_{sig}"))
+                bzc = col_pick(df, "Bubble z (µm)", ["vb_z", "bub_z"], f"b1_bz_{sig}", optional=True)
+            mz = num_col(df, mzc) if mzc is not None else (mx + my) / 2
+            bz = num_col(df, bzc) if bzc is not None else (bx + by) / 2
+            if mzc is None or bzc is None:
+                st.caption("No z measured: z is taken as the mean of x and y.")
+            a, b, c = st.columns(3)
+            e_xy = a.number_input("± x and y", value=1.0, min_value=0.0, key="b1_exy")
+            e_type = b.selectbox("As", ["Abs", "Perc"], format_func={"Abs": "µm", "Perc": "%"}.get, key="b1_et")
+            e_dist = c.selectbox("Distribution", ["normal", "uniform"], key="b1_ed")
+            zrule = st.radio("± z", ["Same as x and y", "Half the difference between x and y"],
+                             index=1 if (mzc is None or bzc is None) else 0, horizontal=True, key="b1_ez",
+                             help="When z wasn't measured, the x–y difference is a measure of how far from a "
+                                  "sphere the inclusion is, and so of how uncertain z is.")
+            if zrule.startswith("Half"):
+                # measurement error and shape uncertainty combined in quadrature, so a round (x = y) inclusion still
+                # gets the measurement error on z
+                ex_m = e_xy if e_type == "Abs" else e_xy / 100 * mz
+                ex_b = e_xy if e_type == "Abs" else e_xy / 100 * bz
+                ez_m = np.sqrt(ex_m ** 2 + (0.5 * (mx - my)) ** 2)
+                ez_b = np.sqrt(ex_b ** 2 + (0.5 * (bx - by)) ** 2)
+                if e_type == "Perc":
+                    ez_m, ez_b = 100 * ez_m / mz, 100 * ez_b / bz
+                st.caption("± z = √(measurement error² + (½|x − y|)²), so round inclusions still get the "
+                           "measurement error.")
+            else:
+                ez_m = ez_b = e_xy
+            kw.update(vol_perc_bub=None, MI_x=mx, MI_y=my, MI_z=mz, VB_x=bx, VB_y=by, VB_z=bz,
+                      error_MI_x=e_xy, error_MI_y=e_xy, error_MI_z=ez_m, error_VB_x=e_xy, error_VB_y=e_xy,
+                      error_VB_z=ez_b, error_type_dimension=e_type, error_dist_dimension=e_dist)
+            vol = 100 * (bx * by * bz) / (mx * my * mz)
+            v_desc = "dimensions"
+
+        st.markdown("**Bubble CO₂ density**")
+        rb, rb_desc = _num_or_col(df, "Bubble density", "b1_rb", sig, 0.02, ["co2_dens", "dens_gcm3"], "g/cm³")
+        eB = _err_input("bubble density", "b1_eB", 0.01, "g/cm³")
+        if st.checkbox("Use a column for the bubble density error", key="b1_eBc",
+                       value=_guess(df.columns, ["std", "err_co2"]) is not None):
+            eB = (num_col(df, col_pick(df, "Bubble density error column", ["std", "err_co2", "err"],
+                                       f"b1_eBcol_{sig}")),) + eB[1:]
+
+        st.markdown("**Melt density**")
+        rm, rm_desc = _num_or_col(df, "Melt density", "b1_rm", sig, 2700.0, ["melt_dens"], "g/cm³ or kg/m³")
+        med = float(np.nanmedian(rm)) if rm.notna().any() else 2700.0
+        m_unit = st.radio("Melt density unit", ["g/cm³", "kg/m³"], index=0 if med < 20 else 1, horizontal=True,
+                          key=f"b1_mu_{sig}")
+        eM = _err_input("melt density", "b1_eM", 80 if m_unit == "kg/m³" else 0.08, m_unit)
+        if st.checkbox("Use a column for the melt density error", key="b1_eMc",
+                       value=_guess(df.columns, ["melt_dens_err", "err_melt"]) is not None):
+            eM = (num_col(df, col_pick(df, "Melt density error column", ["melt_dens_err", "err_melt", "err"],
+                                       f"b1_eMcol_{sig}")),) + eM[1:]
+        f = 1000.0 if m_unit == "g/cm³" else 1.0
+        e_m = eM[0] * f if eM[1] == "Abs" else eM[0]
+
+        glass = col_pick(df, "CO₂ measured in the glass (ppm), to add the bubble to (optional)",
+                         ["co2_liq", "co2_glass", "co2_ppm"], f"b1_gl_{sig}", optional=True)
+        a, b = st.columns(2)
+        n_dup = int(a.number_input("Simulations per inclusion", value=1000, min_value=100, max_value=20000,
+                                   step=100, key="b1_n"))
+        clip = b.checkbox("Don't let simulated values go below zero", value=False, key="b1_clip",
+                          help="DiadFit's neg_values=False: negative simulated volumes and densities are set to "
+                               "~0. Off (the default, as in Example 8a) keeps them, which can give negative CO₂ "
+                               "in a few simulations when uncertainties are large.")
+        ok = (vol.notna() & rb.notna() & rm.notna()).to_numpy()
+        names = (df[scol].astype(str) if scol is not None else pd.Series([f"MI {i + 1}" for i in range(len(df))]))
+        names = names[ok].reset_index(drop=True)
+        fig_i = st.selectbox("Show the simulations for", range(len(names)), format_func=lambda i: names.iloc[i],
+                             key=f"b1_fig_{sig}") if len(names) else 0
+        go = st.button(f"Run {int(ok.sum()) * n_dup:,} simulations", type="primary", key="b1_go",
+                       disabled=not ok.any())
+
+    if go:
+        def sel(v):
+            return v[ok].reset_index(drop=True) if isinstance(v, pd.Series) else v
+        args = {k_: sel(v_) for k_, v_ in kw.items()}
+        args.update(sample_ID=names, N_dup=n_dup, CO2_bub_dens_gcm3=sel(rb), melt_dens_kgm3=sel(rm) * f,
+                    error_CO2_bub_dens_gcm3=sel(eB[0]), error_type_CO2_bub_dens_gcm3=eB[1],
+                    error_dist_CO2_bub_dens_gcm3=eB[2], error_melt_dens_kgm3=sel(e_m) if isinstance(e_m, pd.Series)
+                    else e_m, error_type_melt_dens_kgm3=eM[1], error_dist_melt_dens_kgm3=eM[2],
+                    plot_figure=False, fig_i=0, neg_values=not clip)
+        with right, st.spinner("Running simulations..."):
+            try:
+                (av, allr, _), _, _ = call(pf.propagate_CO2_in_bubble, **args)
+            except Exception as e:
+                st.error(f"Simulation failed: {type(e).__name__}: {e}")
+                return
+            # The figure from a run of the chosen inclusion alone: DiadFit before the fig_i fix always drew the
+            # first inclusion's simulations.
+            one = {k_: (v_.iloc[[int(fig_i)]].reset_index(drop=True) if isinstance(v_, pd.Series) else v_)
+                   for k_, v_ in args.items()}
+            one.update(plot_figure=True, fig_i=0)
+            try:
+                _, figs, _ = call(pf.propagate_CO2_in_bubble, _dpi=90, **one)
+            except Exception:
+                figs = []
+        av = av.reset_index(drop=True)
+        av.insert(1, "Bubble_vol_%", sel(vol).to_numpy())
+        if glass is not None:
+            g = sel(num_col(df, glass)).to_numpy()
+            av["CO2_glass_ppm"] = g
+            av["CO2_total_ppm (glass + bubble, no MC)"] = g + av["CO2_eq_in_melt_noMC"]
+            av["CO2_total_ppm_16th"] = g + av["16th_quantile_melt_ppm"]
+            av["CO2_total_ppm_84th"] = g + av["84th_quantile_melt_ppm"]
+        ss.b1_res = (av, allr, figs, names.iloc[int(fig_i)],
+                     f"Volume from {v_desc}; bubble density {rb_desc}; melt density {rm_desc} ({m_unit}); "
+                     f"{n_dup:,} simulations each" + ("; negative values clipped" if clip else ""))
+    if "b1_res" not in ss:
+        right.info("Set the uncertainties, then run the simulations.")
+        return
+    av, allr, figs, fig_name, desc = ss.b1_res
+    with right:
+        st.subheader("Results")
+        st.caption(desc)
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Inclusions", len(av))
+        m2.metric("Median bubble CO₂", f"{av['CO2_eq_in_melt_noMC'].median():.0f} ppm")
+        rel = (av["std_MC_IQR_CO2_equiv_melt_ppm"] / av["CO2_eq_in_melt_noMC"]).replace([np.inf, -np.inf], np.nan)
+        m3.metric("Median 1σ", f"{100 * rel.median():.0f}%")
+        has_g = "CO2_glass_ppm" in av
+        long = [av.assign(what="Bubble only", y=av["CO2_eq_in_melt_noMC"], lo=av["16th_quantile_melt_ppm"],
+                          hi=av["84th_quantile_melt_ppm"])]
+        if has_g:
+            long.append(av.assign(what="Glass + bubble", y=av["CO2_total_ppm (glass + bubble, no MC)"],
+                                  lo=av["CO2_total_ppm_16th"], hi=av["CO2_total_ppm_84th"]))
+        plot = pd.concat(long)
+        xopt = ["Bubble_vol_%"] + (["CO2_glass_ppm"] if has_g else [])
+        xc = st.selectbox("x axis", xopt, key="b1_x", format_func={"Bubble_vol_%": "Bubble vol%",
+                                                                    "CO2_glass_ppm": "CO₂ in glass (ppm)"}.get)
+        base = alt.Chart(plot)
+        st.altair_chart(alt.layer(
+            base.mark_rule(color="grey").encode(x=f"{xc}:Q", y="lo:Q", y2="hi:Q"),
+            base.mark_point(filled=True, size=60, stroke="black", strokeWidth=0.5).encode(
+                x=alt.X(f"{xc}:Q", title={"Bubble_vol_%": "Bubble vol%", "CO2_glass_ppm": "CO₂ in glass (ppm)"}[xc]),
+                y=alt.Y("y:Q", title="CO₂ (ppm), 16th–84th percentile bars"),
+                color=alt.Color("what:N", legend=alt.Legend(orient="top", title=None),
+                                scale=alt.Scale(range=["#d62728", "#1f77b4"])),
+                tooltip=["Filename", "what", alt.Tooltip("y:Q", format=".0f"), alt.Tooltip("lo:Q", format=".0f"),
+                         alt.Tooltip("hi:Q", format=".0f")])
+        ).properties(height=340).interactive(), width="stretch")
+        if figs:
+            with st.expander(f"Simulations for {fig_name} (DiadFit figure)"):
+                show_figs(figs)
+        st.caption("CO2_eq_in_melt_noMC is the value from the measured inputs. The 1σ "
+                   "(std_MC_IQR) is half the 16th–84th percentile range of the simulations, which suits skewed "
+                   "distributions.")
+        st.dataframe(av, hide_index=True)
+        c1, c2 = st.columns(2)
+        c1.download_button("Download results (Excel)", to_excel({"Bubble_CO2": av}), file_name="Bubble_CO2.xlsx",
+                           type="primary", key="b1_dl")
+        c2.download_button(f"Download all {len(allr):,} simulations (CSV)", allr.to_csv(index=False).encode(),
+                           file_name="Bubble_CO2_all_simulations.csv", key="b1_dl2")
+
+
 # %% ----------------------------------------------------------------
 # layout
 
-def _open_tool(name):
-    ss.tool = name
+TOOL_SECTIONS = {"eos": "eos_page", "bub": "bub_page"}  # sidebar sections outside the fitting workflow
+
+
+def _open_tool(tool):
+    """A page in a tool section was picked: show it, and clear the other selections so only one item is marked."""
+    if ss.get(TOOL_SECTIONS[tool]):
+        ss.tool = tool
+        for k in ("page", "qpage"):
+            if ss.get(k) is not None:
+                ss["_last_" + k] = ss[k]
+            ss[k] = None
+        for other, key in TOOL_SECTIONS.items():
+            if other != tool:
+                ss[key] = None
 
 
 def _close_tool():
+    """A workflow step was picked: leave the tool pages."""
     ss.tool = None
+    for key in TOOL_SECTIONS.values():
+        ss[key] = None
 
 
 with st.sidebar:
     st.title("DiadFit")
-    st.caption("Fermi diad fitting for WITEC Raman spectra")
+    st.divider()
+    st.title("Fermi diad fitting")
+    st.caption("Raman spectra of CO₂ from WITEC, Renishaw or HORIBA instruments")
     mode = st.radio("Mode", ["Full workflow", QUICK], key="mode", horizontal=True, on_change=_close_tool,
                     help="Quick peak fitting: approximate densities with one set of fit settings and an average Ne "
                          "correction factor, without Ne line or metadata files.")
     if mode == QUICK:
         _clean_radio_state("qpage", QUICK_STEPS)
-        page = _clean_choice(st.radio("Step", QUICK_STEPS, key="qpage", on_change=_close_tool,
+        ss.setdefault("qpage", QUICK_STEPS[0])
+        page = _clean_choice(st.radio("Step", QUICK_STEPS, key="qpage", on_change=_close_tool, index=None,
                                       format_func=lambda p: f"{p} ✓" if (done(p) if p == "Data" else "q_final" in ss)
                                       else p), QUICK_STEPS)
+        page = page or ss.get("_last_qpage") or QUICK_STEPS[0]
     else:
         _clean_radio_state("page", STEPS)
+        ss.setdefault("page", STEPS[0])
         page = _clean_choice(st.radio("Step", STEPS, format_func=lambda p: f"{p} ✓" if done(p) else p, key="page",
-                                      on_change=_close_tool),
+                                      on_change=_close_tool, index=None),
                              STEPS)
+        page = page or ss.get("_last_page") or STEPS[0]
     st.divider()
-    st.markdown("**Tools**")
-    on_eos = ss.get("tool") == "eos"
-    st.button("EOS calculations", key="tool_eos", width="stretch", type="primary" if on_eos else "secondary",
-              on_click=_open_tool, args=("eos",),
-              help="CO₂ density → pressure → depth, Monte Carlo uncertainty, microthermometry and H₂O–CO₂ fluids.")
-    if on_eos:
-        st.caption("Click a step above to go back to fitting.")
+    st.title("EOS calculations")
+    st.caption("CO₂ and H₂O–CO₂ equations of state for fluid inclusions")
+    ss.setdefault("eos_page", None)
+    if ss.eos_page is not None and ss.eos_page not in EOS_PAGES:
+        ss.eos_page = None
+    st.radio("EOS calculations", list(EOS_PAGES), key="eos_page", on_change=_open_tool, args=("eos",),
+             index=None, label_visibility="collapsed")
+    st.divider()
+    st.title("Vapour bubbles")
+    st.caption("CO₂ held in melt inclusion vapour bubbles")
+    ss.setdefault("bub_page", None)
+    if ss.bub_page is not None and ss.bub_page not in BUB_PAGES:
+        ss.bub_page = None
+    st.radio("Vapour bubbles", list(BUB_PAGES), key="bub_page", on_change=_open_tool, args=("bub",),
+             index=None, label_visibility="collapsed")
     st.divider()
     st.markdown("[Documentation](https://diadfit.readthedocs.io) · [GitHub](https://github.com/PennyWieser/DiadFit)")
     st.caption(f"DiadFit v{pf.__version__}. Please cite DiadFit (reference in the documentation) and the densimeter "
@@ -3458,8 +3824,10 @@ with st.sidebar:
 st.caption(f"DiadFit **v{pf.__version__}** · loaded from `{os.path.dirname(pf.__file__)}` · "
            f"Ne fit figures saved to disk: {'no' if NE_FIT_EXTRA else 'yes (older DiadFit, slower)'}")
 
-if ss.get("tool") == "eos":
-    page_eos()
+if ss.get("tool") == "eos" and ss.get("eos_page"):
+    page_eos(ss.eos_page)
+elif ss.get("tool") == "bub" and ss.get("bub_page"):
+    page_bub(ss.bub_page)
 else:
     {STEPS[0]: page_data, STEPS[1]: page_neon, STEPS[2]: page_classify, STEPS[3]: page_fit,
      STEPS[4]: page_secondary, STEP_COMBINE: page_combine, QUICK: page_quick}[page]()

@@ -78,7 +78,7 @@ plot_figure=True, fig_i=0, neg_values=True):
         Default true - plots a figure of the row indicated by fig_i (default 1st row, fig_i=0)
 
     neg_values: bool
-        Default True - whether negative values are removed from MC simulations or not. False, replace all negative values with zeros.
+        Default True - negative values in the MC simulations are kept. False - negative simulated values are replaced with ~0 (1e-10).
 
 
     Returns
@@ -296,7 +296,7 @@ error_type_dimension=error_type_dimension, error_dist_dimension=error_dist_dimen
 
     if plot_figure is True:
         all_sims=fig_i
-        all_sims=All_outputs.loc[All_outputs['Filename']==All_outputs['Filename'].iloc[fig_i]]
+        all_sims=All_outputs.loc[All_outputs['Filename']==Sample[fig_i]]  # fig_i is the sample (row of df_step), not a simulation row
 
         fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(10,8))
         ax1.hist(all_sims['vol_perc_bub_with_noise'], bins=50);
@@ -304,7 +304,7 @@ error_type_dimension=error_type_dimension, error_dist_dimension=error_dist_dimen
         ax1.set_ylabel('# of simulations')
 
         ax2.hist(all_sims['melt_dens_kgm3_with_noise'], bins=50);
-        ax2.set_xlabel('MC Melt Density (kg/cm3)')
+        ax2.set_xlabel('MC Melt Density (kg/m3)')
 
         ax3.hist(all_sims['CO2_bub_dens_gcm3_with_noise'], bins=50);
         ax3.set_xlabel('MC Bubble Density (g/cm3)')
@@ -313,8 +313,11 @@ error_type_dimension=error_type_dimension, error_dist_dimension=error_dist_dimen
         ax4.hist(all_sims['CO2_eq_melt_ppm_MC'], bins=50, color='red');
         ax4.set_xlabel('CO2 equivalent in the melt held in the bubble (ppm)')
         ax4.plot([all_sims['CO2_eq_melt_ppm_noMC'].iloc[0], 	all_sims['CO2_eq_melt_ppm_noMC'].iloc[0]], [0, N_dup/20], '-k', label='Preferred value');
-        ax4.plot([all_sims['CO2_eq_melt_ppm_noMC'].iloc[0]+np.std(all_sims['CO2_eq_melt_ppm_MC']), 	all_sims['CO2_eq_melt_ppm_noMC'].iloc[0]+np.std(all_sims['CO2_eq_melt_ppm_MC'])], [0, N_dup/20], ':k', label='Preferred+value+1s MC');
-        ax4.plot([all_sims['CO2_eq_melt_ppm_noMC'].iloc[0]-np.std(all_sims['CO2_eq_melt_ppm_MC']), 	all_sims['CO2_eq_melt_ppm_noMC'].iloc[0]-np.std(all_sims['CO2_eq_melt_ppm_MC'])], [0, N_dup/20], ':k', label='Preferred-value+1s MC');
+        # 16th and 84th percentiles, consistent with std_MC_IQR_CO2_equiv_melt_ppm in the returned table
+        Q16_fig=np.nanpercentile(all_sims['CO2_eq_melt_ppm_MC'], 16)
+        Q84_fig=np.nanpercentile(all_sims['CO2_eq_melt_ppm_MC'], 84)
+        ax4.plot([Q16_fig, Q16_fig], [0, N_dup/20], ':k', label='16th-84th percentile (1σ)');
+        ax4.plot([Q84_fig, Q84_fig], [0, N_dup/20], ':k');
         ax4.legend()
 
     return df_step, All_outputs, fig if 'fig' in locals() else None
@@ -343,7 +346,7 @@ def add_noise_to_variable(original_value, error, error_type, error_dist, N_dup, 
             number of duplicates
 
         neg_values: bool
-            whether negative values are replaced with zeros
+            True keeps negative simulated values; False replaces them with neg_threshold
 
 
         """
@@ -447,7 +450,7 @@ error_melt_dens_kgm3=0, error_type_melt_dens_kgm3='Abs', error_dist_melt_dens_kg
         Default true - plots a figure of the row indicated by fig_i (default 1st row, fig_i=0)
 
     neg_values: bool
-        Default True - whether negative values are removed from MC simulations or not. False, replace all negative values with zeros.
+        Default True - negative values in the MC simulations are kept. False - negative simulated values are replaced with ~0 (1e-10).
 
 
 
