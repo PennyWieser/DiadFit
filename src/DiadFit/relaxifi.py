@@ -218,12 +218,12 @@ def get_R(R_m,b_m,T_K,Pinternal_MPa,Pexternal_MPa,dt_s,method='RK1'):
     Returns:
     - tuple: A tuple containing the updated value of R_m and the derivative dR_dt (rate of change of R).
     """
-    if method == 'RK1'or 'Euler':
+    if method in ('RK1', 'Euler'):
         k1 = dt_s * calculate_dR_dt(R_m=R_m, b_m=b_m, T_K=T_K, Pinternal_MPa=Pinternal_MPa, Pexternal_MPa=Pexternal_MPa)
         dR=k1
         dR_dt = dR / dt_s
         R_m += dR
-    elif method == 'RK2' or 'Heun':
+    elif method in ('RK2', 'Heun'):
         k1 = dt_s * calculate_dR_dt(R_m=R_m, b_m=b_m, T_K=T_K, Pinternal_MPa=Pinternal_MPa, Pexternal_MPa=Pexternal_MPa)
         k2 = dt_s * calculate_dR_dt(R_m=R_m + 0.5 * k1, b_m=b_m, T_K=T_K, Pinternal_MPa=Pinternal_MPa, Pexternal_MPa=Pexternal_MPa)
         dR = ((k1 + k2) / 2)
@@ -243,9 +243,9 @@ def get_R(R_m,b_m,T_K,Pinternal_MPa,Pexternal_MPa,dt_s,method='RK1'):
         k4 = dt_s * calculate_dR_dt(R_m=R_m + k3, b_m=b_m, T_K=T_K, Pinternal_MPa=Pinternal_MPa, Pexternal_MPa=Pexternal_MPa)
         dR = ((k1 + 2 * k2 + 2 * k3 + k4) / 6)
         dR_dt = dR / dt_s
-        R_m += dR / 6
+        R_m += dR
     else:
-        raise ValueError("Unsupported numerical method. Choose from 'RK1' or 'Euler', 'RK2' or 'Huen', 'RK3', 'RK4'")
+        raise ValueError("Unsupported numerical method. Choose from 'RK1' or 'Euler', 'RK2' or 'Heun', 'RK3', 'RK4'")
 
     return R_m, dR_dt
 
@@ -419,9 +419,9 @@ def stretch_in_ascent(*, R_m, b_m, T_K, ascent_rate_ms, depth_path_ini_fin_step=
 
     # This is just to initiate the code, the input values dont matter. 
     
-    results = pd.DataFrame([{'Time(s)': 0,
+    results = pd.DataFrame([{'Time(s)': 0.0,
                             'Step':0,
-                            'dt(s)':0,
+                            'dt(s)':0.0,
                         'Pexternal(MPa)': Pinternal_MPa,
                         'Pinternal(MPa)': Pinternal_MPa,
                         'dR/dt(m/s)': calculate_dR_dt(R_m=R_m, b_m=b_m, Pinternal_MPa=Pinternal_MPa, Pexternal_MPa=Pinternal_MPa, T_K=T_K),
@@ -717,7 +717,7 @@ def loop_R_b_constant_Pext(*,R_m_values, b_m_values, T_K, EOS, Pinternal_MPa, Pe
     - Pexternal_MPa (float): The constant external pressure applied to the FI, in MegaPascals (MPa).
     - totaltime_s (float): The total simulation time, in seconds.
     - steps (int): The number of simulation steps.
-    - T4endcalc_PD (float): The temperature at which to calculate the depths (Kelvin) at the end of the simulations.
+    - T4endcalc_PD (float): The temperature at which to calculate the depths (Celsius) at the end of the simulations.
     - method (str, optional): The numerical integration method to use for change in FI radius. Can be 'RK1' (also 'Euler'), 'RK2' (also 'Heun'), 'RK3', or 'RK4'.
       Defaults to 'RK4'.
     - plotfig (bool, optional): Whether to plot figures showing the changes in time, radius, and CO2 density. Defaults to False.
@@ -747,7 +747,7 @@ def loop_R_b_constant_Pext(*,R_m_values, b_m_values, T_K, EOS, Pinternal_MPa, Pe
                 rho1=crustal_model_config.rho1, rho2=crustal_model_config.rho2, rho3=crustal_model_config.rho3,
                 model=crustal_model_config.model)
             results['Calculated P from rho (MPa)_TrappingT'] = calculate_P_for_rho_T(
-                EOS='SW96', CO2_dens_gcm3=results['CO2_dens_gcm3'], T_K=T4endcalc_PD + 273.15)['P_MPa']
+                EOS=EOS, CO2_dens_gcm3=results['CO2_dens_gcm3'], T_K=T4endcalc_PD + 273.15)['P_MPa']
 
             results['Calculated depths (km)_TrappingT'] = convert_pressure_to_depth(
                 P_kbar=results['Calculated P from rho (MPa)_TrappingT'] / 100,

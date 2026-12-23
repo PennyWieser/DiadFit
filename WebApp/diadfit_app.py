@@ -1772,6 +1772,7 @@ def page_combine():
     with c2:
         st.subheader("Densimeter")
         dens = DENSIMETERS[st.selectbox("Convert splitting to CO₂ density with", list(DENSIMETERS),
+                                        index=list(DENSIMETERS).index("UC Berkeley (Ne lines 1117 and 1447)"),
                                         help="Densimeters are specific to an instrument; only use the one for yours.")]
     if pkl is None and pref is None:
         st.info("Choose the Ne correction.")
@@ -1832,6 +1833,322 @@ def page_combine():
                        file_name=f"Raman_session_{re.sub(r'[^A-Za-z0-9]+', '_', date)}_fitted.xlsx", type="primary")
     with st.expander("All columns"):
         st.dataframe(final, hide_index=True)
+    standard_comparison(final, y)
+    step4_pressure_depth(final, y)
+
+# Long-term standard comparison (bottom of step 4). The UC Berkeley FG04 record ships with the app as
+# FG04_long_term.csv (one row per analysis: Inclusion, Date, Density_g_cm3, Density_sigma_g_cm3, Filename, Operator).
+STD_REF = HERE / "FG04_long_term.csv"
+
+
+def _norm_name(s):
+    """Lower-case, letters and digits only, 'FGO4' read as 'FG04'."""
+    return re.sub(r"[^a-z0-9]", "", str(s).lower()).replace("fgo4", "fg04")
+
+
+def _match_inclusion(fname, names):
+    """Reference inclusion named in a spectrum name, ignoring case and separators ('FG04-A1-4_start' -> 'FG04_A1_4').
+    The name must not run on into more digits, so 'FG04_A1_16' never counts as 'FG04_A1_1'."""
+    f = str(fname).lower().replace("fgo4", "fg04")
+    hits = []
+    for n in names:
+        tokens = re.findall(r"[a-z0-9]+", str(n).lower().replace("fgo4", "fg04"))
+        if tokens and re.search(r"(?<![a-z0-9])" + r"[\s_\-]*".join(tokens) + r"(?![0-9])", f):
+            hits.append(n)
+    return max(hits, key=lambda n: len(str(n))) if hits else None
+
+
+@st.cache_data(show_spinner=False)
+def _load_std_ref(mtime):
+    return pd.read_csv(STD_REF, parse_dates=["Date"])
+
+
+def _robust_stats(x):
+    """Median and a robust 1σ (1.4826 x median absolute deviation), so a few bad analyses don't widen the band."""
+    x = pd.to_numeric(x, errors="coerce").dropna()
+    med = float(x.median())
+    sd = 1.4826 * float((x - med).abs().median())
+    if not sd > 0:
+        sd = float(x.std()) if len(x) > 1 else 0.0
+    return med, sd, len(x)
+
+
+def _session_day(final):
+    if "date" in final and len(final):
+        d = pd.to_datetime(str(final["date"].iloc[0]).strip(), errors="coerce")
+        if pd.notna(d):
+            return d.normalize()
+    return pd.Timestamp.today().normalize()
+
+
+def _std_reference():
+    """The long-term record as a table (Inclusion, Date, Density_g_cm3, Density_sigma_g_cm3, Filename),
+    from the bundled UC Berkeley FG04 file or an uploaded spreadsheet. None if nothing to compare with yet."""
+    src = st.radio("Long-term record", ["UC Berkeley FG04 record", "Upload your own record"],
+                   horizontal=True, key="std_src")
+    if src.startswith("UC"):
+        if not STD_REF.exists():
+            st.error(f"{STD_REF.name} is missing from the WebApp folder.")
+            return None
+        ref = _load_std_ref(STD_REF.stat().st_mtime)
+        st.caption(f"{len(ref)} analyses of FG04 inclusions, {ref['Date'].min():%b %Y} to {ref['Date'].max():%b %Y}, "
+                   "measured on the UC Berkeley WITec and converted with the UC Berkeley densimeter. "
+                   "Only compare data from that instrument and densimeter.")
+        return ref
+    up = st.file_uploader("Your long-term record (.xlsx or .csv)", type=["xlsx", "xls", "csv"], key="std_up",
+                          help="One row per analysis of your standard: a date, a density (g/cm³), and optionally "
+                               "its 1σ and the name of the standard or inclusion.")
+    if up is None:
+        return None
+    try:
+        if up.name.lower().endswith(".csv"):
+            raw = pd.read_csv(up)
+        else:
+            sheets = pd.ExcelFile(up).sheet_names
+            sheet = st.selectbox("Sheet", sheets, key="std_sheet") if len(sheets) > 1 else sheets[0]
+            raw = pd.read_excel(up, sheet_name=sheet)
+    except Exception as e:
+        st.error(f"Could not read {up.name}: {type(e).__name__}: {e}")
+        return None
+    a, b, c, d = st.columns(4)
+    with a:
+        dcol = col_pick(raw, "Date", ["date", "day"], "std_dcol", numeric=False)
+    with b:
+        rcol = col_pick(raw, "Density (g/cm³)", ["density g/cm3", "density_g_cm3", "density"], "std_rcol")
+    with c:
+        ecol = col_pick(raw, "1σ (optional)", ["σ density", "density_sigma", "sigma", "err"], "std_ecol",
+                        optional=True)
+    with d:
+        ncol = col_pick(raw, "Standard / inclusion name (optional)",
+                        ["standard_name", "inclusion", "standard", "name", "sample"], "std_ncol",
+                        optional=True, numeric=False)
+    ref = pd.DataFrame({
+        "Inclusion": raw[ncol].astype(str).str.strip() if ncol is not None else "Standard",
+        "Date": pd.to_datetime(raw[dcol].astype(str).str.strip(), errors="coerce", format="mixed"),
+        "Density_g_cm3": pd.to_numeric(raw[rcol], errors="coerce"),
+        "Density_sigma_g_cm3": pd.to_numeric(raw[ecol], errors="coerce") if ecol is not None else np.nan,
+        "Filename": raw[ncol].astype(str) if ncol is not None else "",
+    }).dropna(subset=["Date", "Density_g_cm3"]).reset_index(drop=True)
+    if ref.empty:
+        st.error("No rows with both a readable date and a density.")
+        return None
+    st.caption(f"{len(ref)} analyses read, {ref['Date'].min():%b %Y} to {ref['Date'].max():%b %Y}.")
+    return ref
+
+
+def standard_comparison(final, y):
+    """Plot today's analyses of a standard against its long-term record."""
+    st.subheader("Compare with the long-term standard")
+    if y != "Density g/cm3":
+        st.info("Choose a densimeter above to compare with the long-term record, which is stored as density.")
+        return
+    ref = _std_reference()
+    if ref is None:
+        return
+
+    c1, c2 = st.columns([2, 1])
+    with c1:
+        text = st.text_input("This session's spectra of the standard have names containing", "FG04", key="std_text",
+                             help="Case-insensitive; 'FGO4' also matches 'FG04'.")
+    t = _norm_name(text)
+    sess = final[[bool(t) and t in _norm_name(f) for f in final["filename"]]].copy()
+    names = sorted(ref["Inclusion"].unique(), key=lambda n: -int((ref["Inclusion"] == n).sum()))
+    sess["Inclusion"] = [_match_inclusion(f, names) for f in sess["filename"]]
+    found = sess["Inclusion"].dropna()
+    default = found.mode().iloc[0] if len(found) else names[0]
+    with c2:
+        inc = st.selectbox("Inclusion", names, index=names.index(default), key="std_inc",
+                           format_func=lambda n: f"{n} ({int((ref['Inclusion'] == n).sum())} analyses)")
+    use_all = st.checkbox("Use every matching spectrum, even if its name doesn't say which inclusion", key="std_all",
+                          value=False, help="For files named e.g. 'FG04_start' with no inclusion number.")
+    today = sess if use_all else sess[sess["Inclusion"] == inc]
+
+    r = ref[ref["Inclusion"] == inc].copy()
+    med, sd, n = _robust_stats(r["Density_g_cm3"])
+    day = _session_day(final)
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Long-term median (g/cm³)", f"{med:.4f}", help=f"n = {n}; robust 1σ = {sd:.4f}")
+    if len(today):
+        mean = float(today["Density g/cm3"].mean())
+        z = (mean - med) / sd if sd > 0 else np.nan
+        m2.metric(f"This session, mean of {len(today)} (g/cm³)", f"{mean:.4f}",
+                  f"{mean - med:+.4f} ({100 * (mean - med) / med:+.1f}%)", delta_color="off")
+        m3.metric("Offset in long-term σ", f"{z:+.1f}σ" if np.isfinite(z) else "n/a")
+        if np.isfinite(z) and abs(z) > 2:
+            st.warning(f"This session's {inc} is {abs(z):.1f}σ from its long-term value. Check the Ne correction "
+                       "and the standard's fits before trusting today's densities.")
+    else:
+        st.info(f"No spectra in this session match '{text}' and {inc}; showing the long-term record only.")
+
+    ref_pts = r.assign(Source="Long-term record", lo=r["Density_g_cm3"] - r["Density_sigma_g_cm3"],
+                       hi=r["Density_g_cm3"] + r["Density_sigma_g_cm3"])
+    sess_pts = pd.DataFrame({"Date": day, "Density_g_cm3": today["Density g/cm3"].to_numpy(),
+                             "Density_sigma_g_cm3": today["σ Density g/cm3"].to_numpy() if "σ Density g/cm3" in today else np.nan,
+                             "Filename": today["filename"].to_numpy(), "Source": "This session"})
+    sess_pts = sess_pts.assign(lo=sess_pts["Density_g_cm3"] - sess_pts["Density_sigma_g_cm3"],
+                               hi=sess_pts["Density_g_cm3"] + sess_pts["Density_sigma_g_cm3"])
+    pts = pd.concat([ref_pts, sess_pts], ignore_index=True)
+    x0, x1 = pts["Date"].min() - pd.Timedelta(days=15), pts["Date"].max() + pd.Timedelta(days=15)
+    band = pd.DataFrame({"x": [x0, x0], "x2": [x1, x1], "lo": [med - 2 * sd, med - sd], "hi": [med + 2 * sd, med + sd],
+                         "Band": ["±2σ", "±1σ"]})
+
+    # y range: fit the data and its error bars, but never wider than the long-term median ± 0.1 g/cm³.
+    # Points or bars beyond that are clipped (hidden) at the edge of the plot.
+    lo_all = np.nanmin(np.r_[pts["lo"].to_numpy(dtype=float), pts["Density_g_cm3"].to_numpy(dtype=float), med - 2 * sd])
+    hi_all = np.nanmax(np.r_[pts["hi"].to_numpy(dtype=float), pts["Density_g_cm3"].to_numpy(dtype=float), med + 2 * sd])
+    pad = 0.05 * max(hi_all - lo_all, 0.002)
+    ydom = [max(lo_all - pad, med - 0.1), min(hi_all + pad, med + 0.1)]
+    yscale = alt.Scale(domain=ydom, zero=False)
+    n_out = int(((pts["Density_g_cm3"] < med - 0.1) | (pts["Density_g_cm3"] > med + 0.1)).sum())
+
+    colours = alt.Scale(domain=["Long-term record", "This session"], range=["#8a8a8a", "#e8590c"])
+    x = alt.X("Date:T", title="Date")  # the shaded bands span x0..x1, which sets the axis range
+    bands = alt.Chart(band).mark_rect(color="#257de0", clip=True).encode(
+        x="x:T", x2="x2:T", y=alt.Y("lo:Q", scale=yscale), y2="hi:Q",
+        opacity=alt.Opacity("Band:N", scale=alt.Scale(domain=["±2σ", "±1σ"], range=[0.08, 0.16]), legend=None))
+    median = alt.Chart(pd.DataFrame({"y": [med]})).mark_rule(color="#257de0", strokeDash=[6, 4]).encode(
+        y=alt.Y("y:Q", scale=yscale))
+    err = pts.dropna(subset=["lo"])
+    bars = alt.Chart(err).mark_rule(strokeWidth=1.5, opacity=0.8, clip=True).encode(
+        x=x, y=alt.Y("lo:Q", scale=yscale), y2="hi:Q", color=alt.Color("Source:N", scale=colours, legend=None))
+    caps = (alt.Chart(err).mark_tick(thickness=1.5, size=8, opacity=0.8, clip=True)
+            .encode(x=x, color=alt.Color("Source:N", scale=colours, legend=None)))
+    caps = caps.encode(y=alt.Y("lo:Q", scale=yscale)) + caps.encode(y=alt.Y("hi:Q", scale=yscale))
+    dots = alt.Chart(pts).mark_point(filled=True, clip=True).encode(
+        x=x, y=alt.Y("Density_g_cm3:Q", title="CO₂ density (g/cm³)", scale=yscale),
+        color=alt.Color("Source:N", scale=colours, title=None, legend=alt.Legend(orient="top")),
+        size=alt.condition(alt.datum.Source == "This session", alt.value(90), alt.value(30)),
+        tooltip=["Filename:N", alt.Tooltip("Date:T", format="%Y-%m-%d"),
+                 alt.Tooltip("Density_g_cm3:Q", title="Density", format=".4f"),
+                 alt.Tooltip("Density_sigma_g_cm3:Q", title="1σ", format=".4f")])
+    st.altair_chart((bands + median + bars + caps + dots).properties(height=340).interactive(bind_y=False),
+                    width="stretch")
+    if n_out:
+        st.caption(f"{n_out} analyses lie more than 0.1 g/cm³ from the median and are off the plot.")
+    st.caption(f"Dashed line: long-term median of {inc}. Shading: ±1σ and ±2σ, where σ is a robust spread "
+               "(1.4826 × median absolute deviation), so a few outliers don't widen it. Error bars: 1σ of each analysis.")
+
+
+
+def _names_matching(names, include, exclude):
+    """Case-insensitive select_names: names containing any comma-separated include string (all if none given)
+    and none of the excludes."""
+    inc = [t.strip().lower() for t in include.split(",") if t.strip()]
+    exc = [t.strip().lower() for t in exclude.split(",") if t.strip()]
+    return [n for n in names
+            if (not inc or any(t in str(n).lower() for t in inc)) and not any(t in str(n).lower() for t in exc)]
+
+
+def _pressure_kbar(rho, t_k, eos, xh, t_amb_k, hloss):
+    """Entrapment pressure (kbar) for each density: pure CO2 (SW96 / SP94), or H2O-CO2 (DZ06) when xh > 0."""
+    rho = pd.Series(np.clip(np.asarray(rho, float), 1e-4, None))
+    if eos == DZ06:
+        p, _ = dz06_pressure(tuple(rho), tuple([t_k] * len(rho)), tuple([xh] * len(rho)), t_amb_k, hloss)
+        return np.asarray(p, float)
+    P, _, _ = call(pf.calculate_P_for_rho_T, CO2_dens_gcm3=rho, T_K=pd.Series([t_k] * len(rho), dtype=float), EOS=eos)
+    return np.asarray(P["P_kbar"], float)
+
+
+def step4_pressure_depth(final, y):
+    """Simple EOS calculation on this session's densities: one temperature and one XH2O for the selected
+    spectra (e.g. the fluid inclusions or the melt inclusion bubbles), then depth from a crustal density model."""
+    st.subheader("Pressure and depth")
+    if y != "Density g/cm3":
+        st.info("Choose a densimeter above to calculate pressures and depths from the CO₂ densities.")
+        return
+    if not st.toggle("Calculate entrapment pressures and depths", key="s4p_on"):
+        st.caption("One temperature and XH₂O for a set of spectra. The EOS tools in the sidebar do more "
+                   "(a temperature per inclusion, Monte Carlo uncertainties).")
+        return
+
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        a, b = st.columns(2)
+        include = a.text_input("Names contain", "FI", key="s4p_inc",
+                               help="Comma-separated, any case, e.g. 'FI' for fluid inclusions or 'MI' for melt "
+                                    "inclusion bubbles. Leave empty for all spectra.")
+        exclude = b.text_input("…and don't contain", "FG04, Ne", key="s4p_exc",
+                               help="Comma-separated, e.g. the standard's name.")
+        names = _names_matching(list(final["filename"]), include, exclude)
+        sel = final[final["filename"].isin(names)].reset_index(drop=True)
+        sel = sel[pd.to_numeric(sel["Density g/cm3"], errors="coerce").notna()].reset_index(drop=True)
+        st.caption(f"{len(sel)} of {len(final)} spectra selected.")
+        if not len(sel):
+            right.info("No spectra match. Change the name filter.")
+            return
+        with st.expander(f"Selected spectra ({len(sel)})"):
+            st.dataframe(sel[["filename", "Density g/cm3"]], hide_index=True)
+
+        t_c = st.number_input("Entrapment temperature (°C)", value=1150.0, step=10.0, key="s4p_t")
+        xh = st.number_input("XH₂O (molar, in the fluid when trapped)", value=0.0, min_value=0.0, max_value=0.99,
+                             step=0.01, format="%.2f", key="s4p_xh",
+                             help="0 = pure CO₂. Above 0, the H₂O–CO₂ EOS of Duan & Zhang (2006) is used.")
+        hloss, t_amb = True, 37.0
+        if xh > 0:
+            if not _has_coolprop():
+                st.warning(f"{DZ06_NAME} needs the CoolProp package (`conda install -c conda-forge coolprop`, then "
+                           "restart the app). Set XH₂O to 0 to use a pure-CO₂ EOS.")
+                return
+            eos = DZ06
+            st.caption(f"EOS: {DZ06_NAME}.")
+            c, d = st.columns([1.4, 1])
+            hloss = c.radio("The H₂O was", ["Lost from the inclusion", "Kept (as a film)"], key="s4p_hloss",
+                            help="Lost: the measured CO₂ density is all that is left, so the bulk density is "
+                                 "recalculated with the H₂O added back. Kept: H₂O is still in the inclusion as a "
+                                 "film on the walls.") == "Lost from the inclusion"
+            t_amb = d.number_input("Room temperature (°C)", value=37.0, step=1.0, key="s4p_amb",
+                                   help="Temperature at which the CO₂ density was measured.")
+        else:
+            eos = eos_choice("s4p_eos")
+        crust, c_desc = crust_input("s4p_c")
+
+    rho = pd.to_numeric(sel["Density g/cm3"], errors="coerce").to_numpy()
+    sig = (pd.to_numeric(sel["σ Density g/cm3"], errors="coerce").fillna(0).to_numpy()
+           if "σ Density g/cm3" in sel else np.zeros(len(sel)))
+    t_k, t_amb_k = t_c + 273.15, t_amb + 273.15
+    try:
+        with right, st.spinner("Calculating pressures" + (" (the H₂O–CO₂ EOS is slow)..." if eos == DZ06 else "...")):
+            p = _pressure_kbar(rho, t_k, eos, xh, t_amb_k, hloss)
+            p_lo = _pressure_kbar(rho - sig, t_k, eos, xh, t_amb_k, hloss)
+            p_hi = _pressure_kbar(rho + sig, t_k, eos, xh, t_amb_k, hloss)
+            dep, _, _ = call(pf.convert_pressure_to_depth, P_kbar=pd.Series(p), **crust)
+            d_lo, _, _ = call(pf.convert_pressure_to_depth, P_kbar=pd.Series(p_lo), **crust)
+            d_hi, _, _ = call(pf.convert_pressure_to_depth, P_kbar=pd.Series(p_hi), **crust)
+    except Exception as e:
+        right.error(f"Calculation failed: {type(e).__name__}: {e}")
+        return
+
+    out = pd.DataFrame({
+        "Spectrum #": np.arange(1, len(sel) + 1), "filename": sel["filename"],
+        "CO2_dens_gcm3": rho, "σ CO2_dens_gcm3": sig, "T_C": t_c, "XH2O": xh,
+        "P_kbar": p, "σ P_kbar": np.abs(p_hi - p_lo) / 2, "P_MPa": 100 * p, "σ P_MPa": 50 * np.abs(p_hi - p_lo),
+        "Depth_km": np.asarray(dep, float),
+        "σ Depth_km": np.abs(np.asarray(d_hi, float) - np.asarray(d_lo, float)) / 2,
+    })
+    labels = {"CO2_dens_gcm3": "CO₂ density (g/cm³)", "Spectrum #": "Spectrum (run order)",
+              "Depth_km": "Depth (km)", "P_kbar": "Pressure (kbar)", "P_MPa": "Pressure (MPa)"}
+    with right:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Inclusions", len(out))
+        m2.metric("Median pressure", f"{np.nanmedian(out['P_kbar']):.2f} kbar ({np.nanmedian(out['P_MPa']):.0f} MPa)")
+        m3.metric("Median depth", f"{np.nanmedian(out['Depth_km']):.1f} km" if out["Depth_km"].notna().any() else "–")
+        a, b = st.columns(2)
+        xc = a.selectbox("x axis", ["CO2_dens_gcm3", "Spectrum #"], key="s4p_x", format_func=labels.get)
+        yc = b.selectbox("y axis", ["Depth_km", "P_kbar", "P_MPa"], key="s4p_y", format_func=labels.get)
+        eos_chart(out, xc, yc, yerr=f"σ {yc}", reverse_y=True, xtitle=labels[xc], ytitle=labels[yc],
+                  tooltip=["filename", alt.Tooltip("CO2_dens_gcm3:Q", title="Density", format=".4f"),
+                           alt.Tooltip("P_kbar:Q", format=".3f"), alt.Tooltip("Depth_km:Q", format=".2f")])
+        if out["Depth_km"].isna().any():
+            st.caption(f"{int(out['Depth_km'].isna().sum())} pressures are outside the range of the crustal "
+                       "density model, so they have no depth.")
+        eos_desc = (f"{DZ06_NAME}, XH₂O {xh:g}, H₂O {'lost' if hloss else 'kept'}" if eos == DZ06 else EOS_NAMES[eos])
+        st.caption(f"{eos_desc}; {t_c:g} °C; crust: {c_desc}. Error bars: from the 1σ density uncertainty only "
+                   "(temperature, XH₂O and the crustal model are taken as exact).")
+        st.dataframe(out, hide_index=True)
+        tag = _safe_name(include) if include.strip() else "all"
+        st.download_button("Download pressures and depths (Excel)", to_excel({"Pressure_depth": out}),
+                           file_name=f"Pressure_depth_{tag}.xlsx", key="s4p_dl")
 
 
 def corrected_splitting(combo, pkl, pref, err):
@@ -2762,7 +3079,6 @@ def _safe_name(s):
 
 EOS_PAGES = {
     "Calculating pressure and depth for FI": "eos_pressure_depth",
-    "Propagating uncertainty": "eos_monte_carlo",
     "Microthermometry": "eos_microthermometry",
     "Visualizing CO₂ EOS": "eos_ptd",
     "H₂O–CO₂ fluids": "eos_h2o",
@@ -2785,7 +3101,8 @@ def page_bub(name):
 
 def eos_pressure_depth():
     st.markdown("Pressure from each fluid inclusion's CO₂ density and entrapment temperature (along its isochore), "
-                "then depth from a crustal density model.")
+                "then depth from a crustal density model. Optionally, propagate the uncertainties in temperature, "
+                "density, crustal density and XH₂O by Monte Carlo simulation (Examples 5c and 5e).")
     left, right = st.columns([1, 1.5], gap="large")
     with left:
         df, sig = eos_data("e1", pd.DataFrame({"Sample": ["FI1", "FI2"], "Density_g_cm3": [0.9, 0.4]}),
@@ -2820,6 +3137,61 @@ def eos_pressure_depth():
             t_amb = b.number_input("Room temperature (°C)", value=37.0, step=1.0, key="e1_amb",
                                    help="Temperature at which the CO₂ density was measured.")
         crust, c_desc = crust_input("e1_c")
+
+        mc = st.toggle("Propagate uncertainties (Monte Carlo)", key="e1_mc",
+                       help="Each inclusion is simulated N times with its inputs drawn from their uncertainties; "
+                            "the spread of the results gives the 1σ on pressure and depth.")
+        go = False
+        if mc and crust.get("model") == "four-step":
+            st.warning("The four-step crustal model can't be used in the Monte Carlo simulation. Choose another model.")
+            mc = False
+        if mc:
+            st.markdown("**Uncertainties (1σ)**")
+            tcol_guess = _guess([c for c in df.columns if c != dcol], ["σ t", "σt", "t_err", "err_t", "sigma_t",
+                                                                       "temp_err", "t_sigma", "σ temp"])
+            how_t = st.radio("Temperature uncertainty", ["From a column", "One value"], index=0 if tcol_guess else 1,
+                             horizontal=True, key=f"e1_eT_how_{sig}",
+                             help="From a column: each inclusion's own 1σ on its entrapment temperature.")
+            if how_t == "From a column":
+                a, b, c = st.columns([1.6, 1, 1])
+                with a:
+                    tecol = col_pick(df.drop(columns=[dcol]), "Temperature 1σ column",
+                                     ["σ t", "t_err", "err_t", "sigma_t", "temp_err", "σ temp", "err", "σ"],
+                                     f"e1_eTc_{sig}")
+                eT_t = b.selectbox("As", ["Abs", "Perc"], format_func={"Abs": "K (= °C)", "Perc": "%"}.get,
+                                   key=f"e1_eTt_{sig}")
+                eT_d = c.selectbox("Distribution", ["normal", "uniform"], key="e1_eTd")
+                eT, eT_desc = (num_col(df, tecol).fillna(0.0), eT_t, eT_d), f"T 1σ from column {tecol}"
+            else:
+                eT = _err_input("temperature", "e1_eT", 50, "K")
+                eT_desc = f"T ±{eT[0]:g} {'%' if eT[1] == 'Perc' else 'K'}"
+            ecol_guess = _guess([c for c in df.columns if c != dcol], ["σ dens", "σ", "sigma", "err", "unc", "std"])
+            how_d = st.radio("CO₂ density uncertainty", ["From a column", "One value"], index=0 if ecol_guess else 1,
+                             horizontal=True, key=f"e1_eD_how_{sig}",
+                             help="From a column: each inclusion's own 1σ, e.g. 'σ Density g/cm3' from step 4.")
+            if how_d == "From a column":
+                a, b, c = st.columns([1.6, 1, 1])
+                with a:
+                    ecol = col_pick(df.drop(columns=[dcol]), "Density 1σ column",
+                                    ["σ dens", "σ", "sigma", "err", "unc", "std"], f"e1_eDc_{sig}")
+                eD_t = b.selectbox("As", ["Abs", "Perc"], format_func={"Abs": "g/cm³", "Perc": "%"}.get,
+                                   key=f"e1_eDt_{sig}")
+                eD_d = c.selectbox("Distribution", ["normal", "uniform"], key="e1_eDd")
+                eD, eD_desc = (num_col(df, ecol).fillna(0.0), eD_t, eD_d), f"density 1σ from column {ecol}"
+            else:
+                eD = _err_input("CO₂ density", "e1_eD", 0.002925, "g/cm³")
+                eD_desc = f"density ±{eD[0]:g} {'%' if eD[1] == 'Perc' else 'g/cm³'}"
+            eC = (0.0, "Abs", "normal")
+            if "crust_dens_kgm3" in crust:
+                eC = _err_input("crustal density", "e1_eC", 0, "kg/m³")
+            eX = _err_input("XH₂O", "e1_eX", 0.05, "abs.") if eos == DZ06 else None
+            n_dup = int(st.number_input("Simulations per inclusion", value=1000, min_value=50, max_value=20000,
+                                        step=100, key="e1_n"))
+            n_calc = len(df) * n_dup
+            if eos == DZ06 and n_calc > 20000:
+                st.warning(f"That is up to {n_calc:,} mixed-fluid calculations, which can take many minutes. "
+                           "Try fewer simulations first.")
+            go = st.button(f"Run the simulations ({n_calc:,})", type="primary", key="e1_go")
     rho = num_col(df, dcol)
     ok = rho.notna() & t_k.notna() & (xh.notna() if xh is not None else True)
     if not ok.any():
@@ -2848,33 +3220,93 @@ def eos_pressure_depth():
         out["P_mixed/P_pure"] = out["P_kbar"] / out["P_kbar_pure_CO2_DZ06"]
     extra = [c for c in src.columns if c not in (dcol, scol)]
     out = pd.concat([out, src[extra].add_prefix("in: ")], axis=1)
+
+    mc_note = None
+    if mc:
+        ok_np = ok.to_numpy()
+        e_d = eD[0][ok_np].reset_index(drop=True) if isinstance(eD[0], pd.Series) else eD[0]
+        e_t = eT[0][ok_np].reset_index(drop=True) if isinstance(eT[0], pd.Series) else eT[0]
+        x_ok = xh[ok].reset_index(drop=True) if xh is not None else None
+        mc_key = (tuple(out["Sample"]), tuple(np.round(out["CO2_dens_gcm3"], 6)), tuple(np.round(t_k[ok], 3)),
+                  tuple(np.round(e_d, 6)) if isinstance(e_d, pd.Series) else e_d, eD[1:],
+                  tuple(np.round(e_t, 4)) if isinstance(e_t, pd.Series) else e_t, eT[1:], eC, eX, eos,
+                  tuple(x_ok) if x_ok is not None else None, str(crust), n_dup)
+        if go:
+            with right:
+                bar = st.progress(0.0, text="Running the simulations...")
+                avs = []
+                try:
+                    for i in range(len(out)):
+                        kw = dict(sample_ID=pd.Series([out["Sample"].iloc[i]]),
+                                  CO2_dens_gcm3=pd.Series([out["CO2_dens_gcm3"].iloc[i]]),
+                                  T_K=pd.Series([float(t_k[ok].iloc[i])]), multiprocess=False,
+                                  EOS="SW96" if eos == DZ06 else eos, N_dup=n_dup, plot_figure=False, fig_i=0,
+                                  error_T_K=float(e_t.iloc[i]) if isinstance(e_t, pd.Series) else e_t,
+                                  error_type_T_K=eT[1], error_dist_T_K=eT[2],
+                                  error_CO2_dens=float(e_d.iloc[i]) if isinstance(e_d, pd.Series) else e_d,
+                                  error_type_CO2_dens=eD[1], error_dist_CO2_dens=eD[2],
+                                  error_crust_dens=eC[0], error_type_crust_dens=eC[1], error_dist_crust_dens=eC[2],
+                                  **crust)
+                        if eos == DZ06:
+                            kw.update(XH2O=pd.Series([float(x_ok.iloc[i])]), error_XH2O=eX[0],
+                                      error_type_XH2O=eX[1], error_dist_XH2O=eX[2])
+                        (av_i, _, _), _, _ = call(pf.propagate_FI_uncertainty, _figs=False, **kw)
+                        avs.append(av_i)
+                        bar.progress((i + 1) / len(out), text=f"Simulated {i + 1} of {len(out)} inclusions")
+                except Exception as e:
+                    bar.empty()
+                    st.error(f"Simulation failed: {type(e).__name__}: {e}")
+                    return
+                bar.empty()
+            ss.e1_mc_res = (mc_key, pd.concat(avs, ignore_index=True))
+        if ss.get("e1_mc_res") is not None and ss.e1_mc_res[0] == mc_key:
+            av = ss.e1_mc_res[1]
+            pe = next((c for c in ("std_dev_MC_P_kbar_from_percentile", "std_dev_MC_P_kbar") if c in av), None)
+            de = next((c for c in ("std_dev_MC_D_km_from_percentile", "std_dev_MC_D_km") if c in av), None)
+            if pe is not None:
+                out.insert(out.columns.get_loc("P_kbar") + 1, "σ P_kbar", np.asarray(av[pe], float))
+                out.insert(out.columns.get_loc("P_MPa") + 1, "σ P_MPa", 100 * np.asarray(av[pe], float))
+            if de is not None:
+                out.insert(out.columns.get_loc("Depth_km") + 1, "σ Depth_km", np.asarray(av[de], float))
+            mc_note = (f"Monte Carlo 1σ from {n_dup:,} simulations per inclusion: {eT_desc}, {eD_desc}"
+                       + (f", crustal density ±{eC[0]:g}" if eC[0] else "")
+                       + (f", XH₂O ±{eX[0]:g} (H₂O assumed lost)" if eX else "") + ".")
+        else:
+            right.info("Set the uncertainties, then press **Run the simulations**. The values below have no "
+                       "uncertainties yet." if "e1_mc_res" not in ss else
+                       "The inputs have changed since the last simulation. Run the simulations again.")
     with right:
         st.subheader("Results")
         if len(out) == 1:
             m1, m2, m3 = st.columns(3)
-            m1.metric("Pressure", f"{out['P_kbar'].iloc[0]:.3f} kbar")
-            m2.metric("Pressure", f"{out['P_MPa'].iloc[0]:.1f} MPa")
-            m3.metric("Depth", f"{out['Depth_km'].iloc[0]:.2f} km" if np.isfinite(out['Depth_km'].iloc[0]) else "–")
+            pm = lambda c, f: (f" ± {out[c].iloc[0]:{f}}" if c in out and np.isfinite(out[c].iloc[0]) else "")
+            m1.metric("Pressure", f"{out['P_kbar'].iloc[0]:.3f}{pm('σ P_kbar', '.3f')} kbar")
+            m2.metric("Pressure", f"{out['P_MPa'].iloc[0]:.1f}{pm('σ P_MPa', '.1f')} MPa")
+            m3.metric("Depth", f"{out['Depth_km'].iloc[0]:.2f}{pm('σ Depth_km', '.2f')} km"
+                      if np.isfinite(out['Depth_km'].iloc[0]) else "–")
         else:
             m1, m2, m3 = st.columns(3)
             m1.metric("Inclusions", len(out))
             m2.metric("Median pressure", f"{out['P_kbar'].median():.2f} kbar")
             m3.metric("Median depth", f"{out['Depth_km'].median():.1f} km")
-            num = [c for c in out.columns if c not in ("Sample",) and pd.to_numeric(out[c], errors="coerce").notna().any()]
+            num = [c for c in out.columns if c not in ("Sample",) and not str(c).startswith("σ ")
+                   and pd.to_numeric(out[c], errors="coerce").notna().any()]
             a, b, c = st.columns(3)
             xc = a.selectbox("x axis", num, index=0, key="e1_x")
             yc = b.selectbox("y axis", ["Depth_km", "P_kbar", "P_MPa"], key="e1_y")
             cc = c.selectbox("Colour by", [None] + [x for x in out.columns if x.startswith("in: ")], key="e1_col",
                              format_func=lambda v: "(none)" if v is None else v)
             plot = out.assign(**{xc: pd.to_numeric(out[xc], errors="coerce")})
-            eos_chart(plot, xc, yc, color=cc, reverse_y=True,
+            yerr = f"σ {yc}" if f"σ {yc}" in plot else None
+            eos_chart(plot, xc, yc, yerr=yerr, color=cc, reverse_y=True, ytitle=f"{yc} ± 1σ" if yerr else None,
                       tooltip=["Sample", alt.Tooltip("CO2_dens_gcm3:Q", format=".4f"),
-                               alt.Tooltip("P_kbar:Q", format=".3f"), alt.Tooltip("Depth_km:Q", format=".2f")])
+                               alt.Tooltip("P_kbar:Q", format=".3f"), alt.Tooltip("Depth_km:Q", format=".2f")]
+                      + ([alt.Tooltip(f"{yerr}:Q", format=".3f")] if yerr else []))
         if out["Depth_km"].isna().any():
             st.caption(f"{int(out['Depth_km'].isna().sum())} pressures are outside the range of the crustal "
                        "density model, so they have no depth.")
         eos_desc = (f"{DZ06_NAME}, {x_desc}, H₂O {'lost' if hloss else 'kept'}" if eos == DZ06 else EOS_NAMES[eos])
-        st.caption(f"{eos_desc}; temperature: {t_desc}; crust: {c_desc}.")
+        st.caption(f"{eos_desc}; temperature: {t_desc}; crust: {c_desc}." + (f" {mc_note}" if mc_note else ""))
         if eos == DZ06:
             r_ = out["P_mixed/P_pure"]
             st.caption(f"Pressures are {100 * (r_.min() - 1):.0f}–{100 * (r_.max() - 1):.0f}% higher than for "
@@ -3039,19 +3471,30 @@ def eos_monte_carlo():
 
 def eos_microthermometry():
     st.markdown("Microthermometry with the Span & Wagner (1996) liquid–vapour curve (Example 5a): density from the "
-                "homogenisation temperature, its uncertainty, and the densities of coexisting liquid and gas.")
+                "homogenisation temperature (with its Monte Carlo uncertainty if you want it), and the densities of "
+                "coexisting liquid and vapour.")
     if not _has_coolprop():
         st.warning("These calculations need the CoolProp package (`conda install -c conda-forge coolprop`, then "
                    "restart the app).")
         return
-    t1, t2, t3 = st.tabs(["Density from homogenisation", "Uncertainty in one measurement",
-                          "Liquid and gas at room temperature"])
+    t1, t3 = st.tabs(["Density from homogenisation",
+                      "Visualizing densities of co-existing liquid and vapor phases"])
     with t1:
         _eos_microthermometry_t1()
-    with t2:
-        _eos_microthermometry_t2()
     with t3:
         _eos_microthermometry_t3()
+
+
+@st.cache_data(show_spinner=False, max_entries=512)
+def _homog_mc(th, hto, err, dist, n):
+    """Monte Carlo on one homogenisation temperature: 1σ of the liquid, gas and bulk densities, and the draws."""
+    (_, allr), _, _ = call(pf.propagate_microthermometry_uncertainty, _figs=False, T_h_C=float(th), Sample_ID="FI",
+                           error_T_h_C=float(err), N_dup=int(n), EOS="SW96", homog_to=hto,
+                           error_dist_T_h_C=dist, error_type_T_h_C="Abs")
+    liq = pd.to_numeric(allr["Liq_gcm3"], errors="coerce")
+    gas = pd.to_numeric(allr["Gas_gcm3"], errors="coerce")
+    bulk = liq if hto == "L" else gas
+    return float(liq.std()), float(gas.std()), float(bulk.std()), allr
 
 
 def _eos_microthermometry_t1():
@@ -3074,6 +3517,26 @@ def _eos_microthermometry_t1():
         if hcol is None:
             h_all = st.radio("All homogenise to", ["L", "V"], horizontal=True, key="e3_hall",
                              format_func={"L": "Liquid", "V": "Vapour"}.get)
+        mc = st.toggle("Propagate the uncertainty in T_h (Monte Carlo)", key="e3_mc",
+                       help="Each homogenisation temperature is simulated N times within its uncertainty; the spread "
+                            "of the resulting densities gives their 1σ.")
+        if mc:
+            ecol_guess = _guess([c for c in df.columns if c != tcol], ["σ", "err", "sigma", "unc", "±"])
+            how_e = st.radio("T_h uncertainty (1σ)", ["One value", "From a column"], index=1 if ecol_guess else 0,
+                             horizontal=True, key=f"e3_eh_{sig}")
+            a, b, c = st.columns(3)
+            if how_e == "From a column":
+                with a:
+                    ecol = col_pick(df.drop(columns=[tcol]), "± column (°C)", ["σ", "err", "sigma", "unc", "±"],
+                                    f"e3_ec_{sig}")
+                e_th, e_desc = num_col(df, ecol).fillna(0.0), f"T_h 1σ from column {ecol}"
+            else:
+                e1 = a.number_input("± (°C)", value=0.3, min_value=0.0, step=0.1, key="e3_e",
+                                    help="E.g. the stage calibration, or how sure you are when the bubble vanished.")
+                e_th, e_desc = pd.Series(e1, index=range(len(df)), dtype=float), f"T_h ±{e1:g} °C"
+            dist = b.selectbox("Distribution", ["normal", "uniform"], key="e3_d")
+            n_mc = int(c.number_input("Simulations", value=1000, min_value=100, max_value=20000, step=100,
+                                      key="e3_n"))
     th = num_col(df, tcol)
     ok = th.notna().to_numpy()
     if not ok.any():
@@ -3088,17 +3551,56 @@ def _eos_microthermometry_t1():
         except Exception as e:
             right.error(f"Calculation failed: {type(e).__name__}: {e}")
             res = None
+        draws = {}
+        if res is not None and mc:
+            e_ok = e_th[ok].reset_index(drop=True)
+            sd = {"σ Bulk_gcm3": [], "σ Liq_gcm3": [], "σ Gas_gcm3": []}
+            try:
+                with right, st.spinner(f"Simulating {len(res)} × {n_mc:,} homogenisation temperatures..."):
+                    for i in range(len(res)):
+                        s_l, s_g, s_b, allr = _homog_mc(float(th[ok].iloc[i]), str(hom.iloc[i]), float(e_ok.iloc[i]),
+                                                        dist, n_mc)
+                        sd["σ Liq_gcm3"].append(s_l)
+                        sd["σ Gas_gcm3"].append(s_g)
+                        sd["σ Bulk_gcm3"].append(s_b)
+                        draws[str(res["Sample_ID"].iloc[i]) if "Sample_ID" in res else str(i + 1)] = allr
+            except Exception as e:
+                right.error(f"Simulation failed: {type(e).__name__}: {e}")
+                sd = None
+            if sd is not None:
+                res = res.copy()
+                for col_, vals in sd.items():
+                    base_ = col_[2:]
+                    pos = res.columns.get_loc(base_) + 1 if base_ in res else len(res.columns)
+                    res.insert(pos, col_, vals)
         if res is not None:
             with right:
+                pm = lambda c: (f" ± {res[c].iloc[0]:.4f}" if c in res and np.isfinite(res[c].iloc[0]) else "")
                 if len(res) == 1:
                     m1, m2, m3 = st.columns(3)
-                    m1.metric("Bulk density", f"{res['Bulk_gcm3'].iloc[0]:.4f} g/cm³")
-                    m2.metric("Liquid", f"{res['Liq_gcm3'].iloc[0]:.4f} g/cm³")
-                    m3.metric("Gas", f"{res['Gas_gcm3'].iloc[0]:.4f} g/cm³")
+                    m1.metric("Bulk density", f"{res['Bulk_gcm3'].iloc[0]:.4f}{pm('σ Bulk_gcm3')} g/cm³")
+                    m2.metric("Liquid", f"{res['Liq_gcm3'].iloc[0]:.4f}{pm('σ Liq_gcm3')} g/cm³")
+                    m3.metric("Gas", f"{res['Gas_gcm3'].iloc[0]:.4f}{pm('σ Gas_gcm3')} g/cm³")
                 else:
-                    eos_chart(res.assign(homog_to=res["homog_to"].astype(str)), "T_h_C", "Bulk_gcm3",
-                              color="homog_to", xtitle="Homogenisation T (°C)", ytitle="Bulk density (g/cm³)",
-                              tooltip=["Sample_ID", alt.Tooltip("Bulk_gcm3:Q", format=".4f"), "homog_to"])
+                    yerr = "σ Bulk_gcm3" if "σ Bulk_gcm3" in res else None
+                    eos_chart(res.assign(homog_to=res["homog_to"].astype(str)), "T_h_C", "Bulk_gcm3", yerr=yerr,
+                              color="homog_to", xtitle="Homogenisation T (°C)",
+                              ytitle="Bulk density (g/cm³)" + (" ± 1σ" if yerr else ""),
+                              tooltip=["Sample_ID", alt.Tooltip("Bulk_gcm3:Q", format=".4f"), "homog_to"]
+                              + ([alt.Tooltip(f"{yerr}:Q", format=".4f")] if yerr else []))
+                if draws:
+                    st.caption(f"Monte Carlo 1σ: {e_desc}, {dist} distribution, {n_mc:,} simulations each.")
+                    with st.expander("Simulated distributions"):
+                        pick = st.selectbox("Inclusion", list(draws), key="e3_pick") if len(draws) > 1 else list(draws)[0]
+                        allr = draws[pick]
+                        long = pd.concat([pd.DataFrame({"value": allr[c_], "quantity": lab}) for c_, lab in
+                                          (("T_h_C", "Input T (°C)"), ("Liq_gcm3", "Liquid (g/cm³)"),
+                                           ("Gas_gcm3", "Gas (g/cm³)")) if c_ in allr])
+                        st.altair_chart(alt.Chart(long).mark_bar().encode(
+                            x=alt.X("value:Q", bin=alt.Bin(maxbins=30), title=None),
+                            y=alt.Y("count():Q", title="Simulations"),
+                        ).properties(height=180, width=200).facet(column=alt.Column("quantity:N", title=None))
+                            .resolve_scale(x="independent"), width="content")
                 st.caption("Above 31 °C (the critical point) there is no liquid–vapour boundary. To get "
                            "pressures and depths, copy the bulk densities into **Pressure and depth**.")
                 st.dataframe(res, hide_index=True)
@@ -3150,8 +3652,8 @@ def _eos_microthermometry_t3():
     with left:
         st.metric("Liquid", f"{one['Liq_gcm3'].iloc[0]:.3f} g/cm³")
         st.metric("Gas", f"{one['Gas_gcm3'].iloc[0]:.3f} g/cm³")
-        st.caption("For a bubble denser than the critical density analysed at room temperature, the Raman only "
-                   "sees the gas (DeVitre et al. 2023, Volcanica).")
+        st.caption("For a bulk density greater than the critical density (0.468 g/cm³) analysed at room temperature, "
+                   "a double peak from liquid + vapour contributions is identified.")
     with right:
         long = pd.concat([pd.DataFrame({"T (°C)": curve["T_h_C"], "Density (g/cm³)": curve[c_], "Phase": lab})
                           for c_, lab in (("Liq_gcm3", "Liquid"), ("Gas_gcm3", "Gas"))])
@@ -3174,8 +3676,19 @@ def _parse_list(text, default):
 
 def eos_ptd():
     st.markdown("Pressure, temperature and CO₂ density are linked by the equation of state: from any two you can "
-                "calculate the third (Examples 5a and 5b). Results are shown for both equations of state.")
+                "calculate the third (Examples 5a and 5b). For an H₂O–CO₂ fluid, see how XH₂O changes the "
+                "pressures and densities.")
     cp = _has_coolprop()
+    fluid = st.radio("Fluid", ["CO2", "H2O-CO2"], horizontal=True, key="e4_fluid",
+                     format_func={"CO2": "Pure CO₂ (Span & Wagner, Sterner & Pitzer)",
+                                  "H2O-CO2": f"H₂O–CO₂ ({DZ06_NAME.split(',')[0]})"}.get)
+    if fluid == "H2O-CO2":
+        if not cp:
+            st.warning(f"{DZ06_NAME} needs the CoolProp package (`conda install -c conda-forge coolprop`, then "
+                       "restart the app).")
+            return
+        _eos_ptd_mixed()
+        return
     eos_list = ["SW96", "SP94"] if cp else ["SP94"]
     st.subheader("Calculator")
     what = st.radio("Calculate", ["Pressure", "Density", "Temperature"], horizontal=True, key="e4_what",
@@ -3260,6 +3773,113 @@ def eos_ptd():
             ).properties(height=340).interactive(), width="stretch")
             st.caption(f"{EOS_NAMES[eos_list[0]]}. Depth at {crho:g} kg/m³: 1 kbar ≈ {1e5 / (9.81 * crho):.2f} km "
                        "(shown when you hover).")
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _dz06_props(p_kbar, t_k, xh2o):
+    """Density (g/cm³) of an H₂O–CO₂ fluid at each P (kbar), one T (K) and XH₂O (Duan & Zhang 2006)."""
+    n = len(p_kbar)
+    res, _, _ = call(pf.calc_prop_knownP_EOS_DZ2006, P_kbar=pd.Series(p_kbar, dtype=float),
+                     T_K=pd.Series([t_k] * n, dtype=float), XH2O=pd.Series([xh2o] * n, dtype=float))
+    return np.asarray(res["Density (g/cm3)"], float)
+
+
+def _eos_ptd_mixed():
+    """Visualise the H₂O–CO₂ EOS of Duan & Zhang (2006): how XH₂O changes pressures and fluid densities."""
+    st.caption(f"{DZ06_NAME}. The lines are coloured by XH₂O (molar, in the fluid when trapped); XH₂O = 0 is pure CO₂ "
+               "with the same EOS. These calculations are slow, so keep the lists short.")
+    a, b = st.columns([1.4, 1])
+    hloss = a.radio("The H₂O was", ["Lost from the inclusion", "Kept (as a film)"], horizontal=True, key="e4m_hloss",
+                    help="Lost: the measured CO₂ density is all that is left, so the bulk density is recalculated "
+                         "with the H₂O added back. Kept: H₂O is still in the inclusion as a film on the walls.") \
+        == "Lost from the inclusion"
+    t_amb = b.number_input("Room temperature (°C)", value=37.0, step=1.0, key="e4m_amb",
+                           help="Temperature at which the CO₂ density was measured.")
+
+    st.subheader("Calculator")
+    what = st.radio("Calculate", ["Pressure", "Density"], horizontal=True, key="e4m_what",
+                    format_func={"Pressure": "Entrapment pressure (from measured CO₂ density, T and XH₂O)",
+                                 "Density": "Fluid density (from P, T and XH₂O)"}.get)
+    c = st.columns(4)
+    rho = c[0].number_input("Measured CO₂ density (g/cm³)", value=0.5, step=0.05, format="%.4f", key="e4m_rho",
+                            disabled=what == "Density")
+    t_c = c[1].number_input("Temperature (°C)", value=1150.0, step=10.0, key="e4m_t")
+    p = c[2].number_input("Pressure (kbar)", value=1.0, step=0.1, format="%.4f", key="e4m_p",
+                          disabled=what == "Pressure")
+    xh = c[3].number_input("XH₂O", value=0.1, min_value=0.0, max_value=0.99, step=0.01, format="%.3f", key="e4m_xh")
+    m = st.columns(3)
+    try:
+        with st.spinner("Calculating..."):
+            if what == "Pressure":
+                pm, pp = dz06_pressure((float(rho),), (t_c + 273.15,), (float(xh),), t_amb + 273.15, hloss)
+                m[0].metric("Entrapment pressure, H₂O–CO₂", f"{pm[0]:.4f} kbar", help=f"{100 * pm[0]:.2f} MPa")
+                m[1].metric("Pure CO₂ (same EOS)", f"{pp[0]:.4f} kbar", help=f"{100 * pp[0]:.2f} MPa")
+                m[2].metric("Difference", f"{100 * (pm[0] / pp[0] - 1):+.1f}%")
+            else:
+                d = _dz06_props((float(p),), t_c + 273.15, float(xh))
+                d0 = _dz06_props((float(p),), t_c + 273.15, 0.0)
+                m[0].metric("Fluid density, H₂O–CO₂", f"{d[0]:.4f} g/cm³")
+                m[1].metric("Pure CO₂ (same EOS)", f"{d0[0]:.4f} g/cm³")
+                m[2].metric("Difference", f"{100 * (d[0] / d0[0] - 1):+.1f}%")
+    except Exception as e:
+        st.error(f"Calculation failed: {type(e).__name__}: {e}")
+
+    st.divider()
+    left, right = st.columns(2, gap="large")
+    with left:
+        st.subheader("Isochores by XH₂O")
+        x1 = sorted(_parse_list(st.text_input("XH₂O values", "0, 0.1, 0.2, 0.3", key="e4m_iso_x"), [0.0, 0.1]))
+        d1 = st.number_input("Measured CO₂ density (g/cm³)", value=0.6, step=0.05, format="%.3f", key="e4m_iso_d")
+        tr = st.slider("Temperature range (°C)", 32, 2000, (600, 1400), key="e4m_iso_t")
+        T = np.linspace(tr[0], tr[1], 25) + 273.15
+        rows = []
+        with st.spinner("Calculating isochores..."):
+            for x in x1:
+                try:
+                    pm, _ = dz06_pressure(tuple([float(d1)] * len(T)), tuple(T), tuple([float(x)] * len(T)),
+                                          t_amb + 273.15, hloss)
+                    rows.append(pd.DataFrame({"T (°C)": T - 273.15, "P (kbar)": pm, "XH₂O": f"{x:g}"}))
+                except Exception:
+                    pass
+        if rows:
+            st.altair_chart(alt.Chart(pd.concat(rows)).mark_line().encode(
+                x="T (°C):Q", y=alt.Y("P (kbar):Q"),
+                color=alt.Color("XH₂O:N", sort=[f"{x:g}" for x in x1], scale=alt.Scale(scheme="viridis"),
+                                legend=alt.Legend(title="XH₂O", orient="right")),
+                tooltip=["XH₂O", alt.Tooltip("T (°C):Q", format=".0f"), alt.Tooltip("P (kbar):Q", format=".3f")]
+            ).properties(height=340).interactive(), width="stretch")
+            st.caption(f"Entrapment pressure for a measured CO₂ density of {d1:g} g/cm³, H₂O "
+                       f"{'lost' if hloss else 'kept'}.")
+        else:
+            st.info("Enter XH₂O values between 0 and 0.99.")
+    with right:
+        st.subheader("Fluid density against pressure by XH₂O")
+        x2 = sorted(_parse_list(st.text_input("XH₂O values", "0, 0.1, 0.2, 0.3", key="e4m_dp_x"), [0.0, 0.1]))
+        t2 = st.number_input("Temperature (°C)", value=1200.0, step=10.0, key="e4m_dp_t")
+        pr = st.slider("Pressure range (kbar)", 0.0, 30.0, (0.5, 10.0), step=0.5, key="e4m_dp_p")
+        crho = st.number_input("Crustal density for the depth scale (kg/m³)", value=2700.0, step=50.0,
+                               key="e4m_dp_rho")
+        Pk = np.linspace(max(pr[0], 0.05), pr[1], 40)
+        rows = []
+        with st.spinner("Calculating densities..."):
+            for x in x2:
+                try:
+                    rows.append(pd.DataFrame({"P (kbar)": Pk, "Depth (km)": 1e5 * Pk / (9.81 * crho),
+                                              "Density (g/cm³)": _dz06_props(tuple(Pk), t2 + 273.15, float(x)),
+                                              "XH₂O": f"{x:g}"}))
+                except Exception:
+                    pass
+        if rows:
+            st.altair_chart(alt.Chart(pd.concat(rows)).mark_line().encode(
+                x=alt.X("P (kbar):Q"), y=alt.Y("Density (g/cm³):Q"),
+                color=alt.Color("XH₂O:N", sort=[f"{x:g}" for x in x2], scale=alt.Scale(scheme="viridis"),
+                                legend=alt.Legend(title="XH₂O", orient="top")),
+                tooltip=["XH₂O", alt.Tooltip("P (kbar):Q", format=".2f"), alt.Tooltip("Depth (km):Q", format=".1f"),
+                         alt.Tooltip("Density (g/cm³):Q", format=".3f")]
+            ).properties(height=340).interactive(), width="stretch")
+            st.caption(f"Bulk density of the H₂O–CO₂ fluid at {t2:g} °C. Depth at {crho:g} kg/m³: "
+                       f"1 kbar ≈ {1e5 / (9.81 * crho):.2f} km (shown when you hover).")
+        else:
+            st.info("Enter XH₂O values between 0 and 0.99.")
 
 
 def eos_h2o():
@@ -3752,10 +4372,1636 @@ def bub_co2():
                            file_name="Bubble_CO2_all_simulations.csv", key="b1_dl2")
 
 
+
+# %% ----------------------------------------------------------------
+# FI re-equilibration (Examples 9a-c): stretching of CO2 fluid inclusions in olivine by power-law creep, with RelaxiFI
+# (DeVitre & Wieser), based on Wanamaker & Evans (1989).
+
+RELAX_PAGES = {
+    "Stretching during ascent": "relax_ascent",
+    "Stretching at the surface": "relax_surface",
+    "Stretching during stalling": "relax_stalling",
+}
+TIME_UNITS = {"seconds": 1.0, "minutes": 60.0, "hours": 3600.0, "days": 86400.0, "years": 365.25 * 86400.0}
+RK_METHODS = {"RK1": "Euler (RK1)", "RK2": "Heun (RK2)", "RK3": "RK3", "RK4": "RK4"}
+
+
+def _relax_intro():
+    st.caption("Models how CO₂ fluid inclusions in olivine stretch by power-law creep when their internal pressure "
+               "is higher than the pressure outside, lowering the CO₂ density and so the depth you would calculate. "
+               "RelaxiFI (DeVitre & Wieser), based on Wanamaker & Evans (1989); for CO₂ inclusions in olivine only.")
+
+
+def _time_input(key, value, unit):
+    a, b = st.columns([1.3, 1])
+    v = a.number_input("Time", value=float(value), min_value=0.0, key=key + "_v", format="%g")
+    u = b.selectbox("Unit", list(TIME_UNITS), index=list(TIME_UNITS).index(unit), key=key + "_u")
+    return v * TIME_UNITS[u], u, f"{v:g} {u}"
+
+
+def _fi_size(key, r_um, b_um, list_ok=False):
+    a, b = st.columns(2)
+    if list_ok:
+        r = _parse_list(a.text_input("Inclusion radii (µm)", str(r_um), key=key + "_r"), [1.0])
+        d = _parse_list(b.text_input("Distances to defect (µm)", str(b_um), key=key + "_b",
+                                     help="Distance from the inclusion's centre to the nearest crystal defect."),
+                        [100.0])
+        return [x * 1e-6 for x in r], [x * 1e-6 for x in d]
+    r = a.number_input("Inclusion radius (µm)", value=float(r_um), min_value=0.01, key=key + "_r", format="%g")
+    d = b.number_input("Distance to defect (µm)", value=float(b_um), min_value=0.1, key=key + "_b",
+                       format="%g", help="Distance from the inclusion's centre to the nearest crystal defect.")
+    return r * 1e-6, d * 1e-6
+
+
+def _rk_method(key, default="RK1"):
+    return st.selectbox("Numerical method", list(RK_METHODS), index=list(RK_METHODS).index(default),
+                        format_func=RK_METHODS.get, key=key,
+                        help="How the change in radius is integrated over each step. More steps make any method "
+                             "more accurate.")
+
+
+def _crust_config(crust):
+    return pf.config_crustalmodel(**crust)
+
+
+def _depth_from_P(P_MPa, crust):
+    d, _, _ = call(pf.convert_pressure_to_depth, P_kbar=pd.Series(np.atleast_1d(P_MPa), dtype=float) / 100, **crust)
+    return np.asarray(d, float)
+
+
+def _line_chart(df, x, y, color, xtitle, ytitle, dash=None, reverse_x=False, height=260):
+    enc = dict(x=alt.X(f"{x}:Q", title=xtitle, scale=alt.Scale(reverse=reverse_x)),
+               y=alt.Y(f"{y}:Q", title=ytitle, scale=alt.Scale(zero=False)),
+               color=alt.Color(f"{color}:N", legend=alt.Legend(orient="top")),
+               tooltip=[color] + ([dash] if dash else []) + [alt.Tooltip(f"{x}:Q", format=".4g"),
+                                                            alt.Tooltip(f"{y}:Q", format=".5g")])
+    if dash:
+        enc["strokeDash"] = alt.StrokeDash(f"{dash}:N", legend=alt.Legend(orient="top"))
+    return alt.Chart(df).mark_line(point=len(df) <= 200).encode(**enc).properties(height=height).interactive()
+
+
+def page_relax(name):
+    st.header(name)
+    _relax_intro()
+    globals()[RELAX_PAGES[name]]()
+
+
+def relax_ascent():
+    st.markdown("An inclusion trapped at the starting depth rises at a constant rate at constant temperature. "
+                "The pressure outside falls with depth, so the inclusion stretches on the way up (Example 9a: a 1 µm "
+                "inclusion, 100 µm from the rim, rising from 10 km at 1 m/s, Hawaiian-style, at 1200 °C).")
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        t_c = st.number_input("Temperature (°C)", value=1200.0, step=10.0, key="ra_t")
+        R_m, b_m = _fi_size("ra", 1, 100)
+        rates = _parse_list(st.text_input("Ascent rates (m/s)", "1", key="ra_rates",
+                                          help="Several, separated by commas, to compare them (e.g. 0.01, 0.1, 1)."),
+                            [1.0])
+        a, b, c = st.columns(3)
+        d0 = a.number_input("Start depth (km)", value=10.0, min_value=0.1, key="ra_d0")
+        d1 = b.number_input("End depth (km)", value=0.0, min_value=0.0, key="ra_d1")
+        n = int(c.number_input("Steps", value=20, min_value=3, max_value=5000, key="ra_n",
+                               help="More is better, especially for slow ascent."))
+        crust, c_desc = crust_input("ra_c", mc=True)
+        eos = eos_choice("ra_eos", label="CO₂ equation of state")
+        method = _rk_method("ra_m", "RK4")
+        upd = st.checkbox("Keep the distance to the defect at 1000 × the radius as the inclusion grows",
+                          key="ra_upd", help="DiadFit's update_b.")
+        go = st.button(f"Run {len(rates)} model{'s' if len(rates) > 1 else ''}", type="primary", key="ra_go")
+    if go:
+        if d1 >= d0:
+            right.error("The start depth must be deeper than the end depth.")
+            return
+        out, rows = [], []
+        with right, st.spinner("Modelling..."):
+            for r in rates:
+                try:
+                    res, _, _ = call(pf.stretch_in_ascent, R_m=R_m, b_m=b_m, T_K=t_c + 273.15, ascent_rate_ms=r,
+                                     depth_path_ini_fin_step=[d0, d1, n], crustal_model_config=_crust_config(crust),
+                                     EOS=eos, plotfig=False, report_results="fullpath", method=method, update_b=upd)
+                except BaseException as e:  # DiadFit raises a bare Warning for too few steps
+                    st.error(f"{r:g} m/s: {type(e).__name__}: {e}")
+                    continue
+                res = res.astype({c_: float for c_ in res.columns if c_ != "Step"}, errors="ignore")
+                res.insert(0, "Ascent rate (m/s)", f"{r:g}")
+                out.append(res)
+                rho0, rho1 = res["CO2_dens_gcm3"].iloc[0], res["CO2_dens_gcm3"].iloc[-1]
+                p_app, _, _ = call(pf.calculate_P_for_rho_T, CO2_dens_gcm3=rho1, T_K=t_c + 273.15, EOS=eos)
+                d_app = _depth_from_P(float(p_app["P_MPa"].iloc[0]), crust)[0]
+                rows.append({"Ascent rate (m/s)": r, "Decompression rate (MPa/s)": (res["Pexternal(MPa)"].iloc[0]
+                             - res["Pexternal(MPa)"].iloc[-1]) / max(res["Time(s)"].iloc[-1], 1e-12),
+                             "Time (hours)": res["Time(s)"].iloc[-1] / 3600,
+                             "Density start (g/cm³)": rho0, "Density end (g/cm³)": rho1,
+                             "Density change (%)": 100 * (rho1 - rho0) / rho0,
+                             "Radius change (%)": 100 * res["ΔR/R0 (fractional change in radius)"].iloc[-1],
+                             "Apparent entrapment depth (km)": d_app, "True entrapment depth (km)": d0})
+        if out:
+            ss.ra_res = (pd.concat(out, ignore_index=True), pd.DataFrame(rows),
+                         f"{t_c:g} °C; R = {R_m * 1e6:g} µm; b = {b_m * 1e6:g} µm; {EOS_NAMES[eos]}; "
+                         f"{RK_METHODS[method]}; crust: {c_desc}")
+    if "ra_res" not in ss:
+        right.info("Set the conditions, then run the model.")
+        return
+    res, summ, desc = ss.ra_res
+    with right:
+        st.caption(desc)
+        st.dataframe(summ.style.format(precision=4), hide_index=True)
+        rr = res.assign(**{"ΔR/R0 (%)": 100 * res["ΔR/R0 (fractional change in radius)"]})
+        a, b = st.columns(2)
+        a.altair_chart(_line_chart(rr, "Depth(km)", "ΔR/R0 (%)", "Ascent rate (m/s)", "Depth (km)",
+                                   "Change in radius (%)", reverse_x=True), width="stretch")
+        b.altair_chart(_line_chart(rr, "Depth(km)", "CO2_dens_gcm3", "Ascent rate (m/s)", "Depth (km)",
+                                   "CO₂ density (g/cm³)", reverse_x=True), width="stretch")
+        st.caption("Apparent entrapment depth: the depth you would calculate from the final density at this "
+                   "temperature, with the same crustal model.")
+        with st.expander("All steps"):
+            st.dataframe(res, hide_index=True)
+        st.download_button("Download (Excel)", to_excel({"Summary": summ, "All_steps": res}),
+                           file_name="FI_stretching_ascent.xlsx", type="primary", key="ra_dl")
+
+
+def relax_surface():
+    st.markdown("An inclusion sits at constant temperature and constant outside pressure, e.g. in a slowly cooling "
+                "lava flow at the surface (Example 9b: a 1 µm inclusion, 1000 µm from the rim, trapped at ~30 km and "
+                "held at 1200 °C at the surface for a day).")
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        crust, c_desc = crust_input("rs_c", mc=True)
+        how = st.radio("Starting internal pressure from", ["Entrapment depth", "Pressure"], horizontal=True,
+                       key="rs_how")
+        if how == "Entrapment depth":
+            d_trap = st.number_input("Entrapment depth (km)", value=30.0, min_value=0.0, key="rs_d")
+            try:
+                p_trap = 100 * float(pf.find_P_for_kmdepth(target_depth_km=float(d_trap),
+                                                           crustal_model_config=_crust_config(crust),
+                                                           tolerance=0.001)[0])
+            except Exception as e:
+                st.error(f"Could not find the pressure at {d_trap:g} km: {type(e).__name__}: {e}")
+                return
+            st.caption(f"= {p_trap:.0f} MPa with this crustal model.")
+        else:
+            p_trap = st.number_input("Internal pressure (MPa)", value=824.0, min_value=0.0, key="rs_p")
+            d_trap = float(_depth_from_P(p_trap, crust)[0])
+        p_ext = st.number_input("Outside pressure (MPa)", value=0.0, min_value=0.0, key="rs_pext",
+                                help="0 at the surface.")
+        t_c = st.number_input("Temperature (°C)", value=1200.0, step=10.0, key="rs_t")
+        R_m, b_m = _fi_size("rs", 1, 1000)
+        tot, unit, t_desc = _time_input("rs_time", 1, "days")
+        a, b = st.columns(2)
+        n = int(a.number_input("Steps", value=100, min_value=2, max_value=20000, key="rs_n"))
+        with b:
+            method = _rk_method("rs_m", "RK1")
+        eos = eos_choice("rs_eos", label="CO₂ equation of state")
+        go = st.button("Run the model", type="primary", key="rs_go")
+    if go:
+        with right, st.spinner("Modelling..."):
+            try:
+                res, _, _ = call(pf.stretch_at_constant_Pext, R_m=R_m, b_m=b_m, T_K=t_c + 273.15,
+                                 Pinternal_MPa=p_trap, Pexternal_MPa=p_ext, totaltime_s=tot, steps=n, EOS=eos,
+                                 method=method, plotfig=False)
+            except Exception as e:
+                st.error(f"Model failed: {type(e).__name__}: {e}")
+                return
+        res = res.copy()
+        res[f"Time ({unit})"] = res["Time(s)"] / TIME_UNITS[unit]
+        res["Apparent depth (km)"] = _depth_from_P(res["Pinternal(MPa)"], crust)
+        ss.rs_res = (res, d_trap, unit, f"{t_c:g} °C for {t_desc}; R = {R_m * 1e6:g} µm; b = {b_m * 1e6:g} µm; "
+                     f"P outside {p_ext:g} MPa; {EOS_NAMES[eos]}; {RK_METHODS[method]}; crust: {c_desc}")
+    if "rs_res" not in ss:
+        right.info("Set the conditions, then run the model.")
+        return
+    res, d_trap, unit, desc = ss.rs_res
+    with right:
+        st.caption(desc)
+        rho0, rho1 = res["CO2_dens_gcm3"].iloc[0], res["CO2_dens_gcm3"].iloc[-1]
+        d1 = res["Apparent depth (km)"].iloc[-1]
+        m = st.columns(3)
+        m[0].metric("CO₂ density", f"{rho1:.4f} g/cm³", f"{100 * (rho1 - rho0) / rho0:.1f}%")
+        m[1].metric("Apparent depth", f"{d1:.1f} km", f"{d1 - d_trap:.1f} km")
+        m[2].metric("Depth underestimated by", f"{100 * (d_trap - d1) / d_trap:.0f}%" if d_trap else "–")
+        st.caption("Apparent depth: from the inclusion's internal pressure at the model temperature, with the same "
+                   "crustal model (as in Example 9b).")
+        tc = f"Time ({unit})"
+        res["Run"] = "model"
+        a, b = st.columns(2)
+        a.altair_chart(_line_chart(res, tc, "Apparent depth (km)", "Run", tc, "Apparent depth (km)")
+                       .encode(color=alt.value("#d62728")), width="stretch")
+        b.altair_chart(_line_chart(res, tc, "CO2_dens_gcm3", "Run", tc, "CO₂ density (g/cm³)")
+                       .encode(color=alt.value("black")), width="stretch")
+        with st.expander("All steps"):
+            st.dataframe(res.drop(columns=["Run"]), hide_index=True)
+        st.download_button("Download (Excel)", to_excel({"Stretching": res.drop(columns=["Run"])}),
+                           file_name="FI_stretching_surface.xlsx", type="primary", key="rs_dl")
+
+
+# Glass/melt MgO thermometers for Hawaiian tholeiites: name -> (slope, intercept, round to 10 °C?, citation)
+MGO_THERMOMETERS = {
+    "Helz & Thornber (1987): 20.1 × MgO + 1014": (20.1, 1014.0, False, "Helz and Thornber, 1987"),
+    "Shea et al. (2022): 21.2 × MgO + 1017": (21.2, 1017.0, True, "Shea et al., 2022"),
+}
+
+
+def _mgo_temp(mgo, name):
+    a, c, rnd, _ = MGO_THERMOMETERS[name]
+    t = a * mgo + c
+    return round(t, -1) if rnd else round(t)
+
+
+def _reservoir(key, label, depth, mgo, thermometer):
+    """Depth and temperature (°C) of a reservoir; the temperature is typed in, or calculated from melt MgO."""
+    st.markdown(f"**{label}**")
+    d = st.number_input("Depth (km)", value=float(depth), min_value=0.0, key=key + "_d")
+    how = st.radio("Temperature from", ["Melt MgO", "Temperature"], horizontal=True, key=key + "_how")
+    if how == "Melt MgO":
+        a, b = st.columns(2)
+        m = a.number_input("Melt MgO (wt%)", value=float(mgo), min_value=0.0, step=0.5, key=key + "_mgo")
+        t = _mgo_temp(m, thermometer)
+        b.metric(f"Temp (using {MGO_THERMOMETERS[thermometer][3]})", f"{t:g} °C")
+    else:
+        t = st.number_input("Temperature (°C)", value=float(_mgo_temp(mgo, thermometer)), step=10.0,
+                            key=key + "_t")
+    return d, t
+
+
+def relax_stalling():
+    st.markdown("An inclusion trapped in a deeper reservoir is carried to a shallower one and stored there. Its "
+                "internal pressure is now higher than the pressure around it, so it stretches over time (Example "
+                "9c: inclusions trapped in Kīlauea's South Caldera reservoir, 4 km, stored in the Halemaʻumaʻu "
+                "reservoir, 1 km, for 2 years).")
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        ryan = next(k for k, v in CRUST_MODELS.items() if v == "ryan_lerner")
+        ss.setdefault("rt_c_model", ryan)
+        crust, c_desc = crust_input("rt_c", mc=True)
+        eos = eos_choice("rt_eos", label="CO₂ equation of state")
+        thermo = st.selectbox("MgO thermometer", list(MGO_THERMOMETERS), key="rt_thermo",
+                              help="Used when a reservoir's temperature comes from melt MgO. Both are calibrated "
+                                   "on Kīlauea compositions. Shea et al. (2022) is the one used in Example 9c, "
+                                   "rounded to the nearest 10 °C as there.")
+        d_trap, t_trap = _reservoir("rt_trap", "Where it was trapped", 4, 13, thermo)
+        d_store, t_store = _reservoir("rt_store", "Where it is stored", 1, 6.5, thermo)
+        try:
+            cfg = _crust_config(crust)
+            p_trap = 100 * float(pf.find_P_for_kmdepth(target_depth_km=float(d_trap), crustal_model_config=cfg,
+                                                       tolerance=0.001)[0])
+            p_store = 100 * float(pf.find_P_for_kmdepth(target_depth_km=float(d_store), crustal_model_config=cfg,
+                                                        tolerance=0.001)[0])
+            rho0 = float(np.ravel(call(pf.calculate_rho_for_P_T, EOS=eos, P_kbar=p_trap / 100,
+                                       T_K=t_trap + 273.15)[0])[0])
+            p_int = float(call(pf.calculate_P_for_rho_T, EOS=eos, CO2_dens_gcm3=rho0,
+                               T_K=t_store + 273.15)[0]["P_MPa"].iloc[0])
+        except Exception as e:
+            st.error(f"Could not set up the reservoirs: {type(e).__name__}: {e}")
+            return
+        st.caption(f"Trapped at {p_trap:.0f} MPa and {t_trap:g} °C → CO₂ density {rho0:.4f} g/cm³. At "
+                   f"{t_store:g} °C its internal pressure is {p_int:.0f} MPa, against {p_store:.0f} MPa outside.")
+        Rs, bs = _fi_size("rt", "1, 20", "50, 100, 250, 500", list_ok=True)
+        tot, unit, t_desc = _time_input("rt_time", 2, "years")
+        a, b = st.columns(2)
+        n = int(a.number_input("Steps", value=1000, min_value=10, max_value=20000, key="rt_n",
+                               help="More is better but slower."))
+        with b:
+            method = _rk_method("rt_m", "RK1")
+        n_runs = len(Rs) * len(bs)
+        go = st.button(f"Run {n_runs} model{'s' if n_runs > 1 else ''}", type="primary", key="rt_go")
+    if go:
+        out, rows = [], []
+        with right:
+            bar = st.progress(0.0, text="Modelling...")
+            k = 0
+            for R in Rs:
+                for bb in bs:
+                    k += 1
+                    bar.progress(k / n_runs, text=f"R = {R * 1e6:g} µm, b = {bb * 1e6:g} µm ({k} of {n_runs})")
+                    try:
+                        res, _, _ = call(pf.stretch_at_constant_Pext, R_m=R, b_m=bb, T_K=t_store + 273.15,
+                                         Pinternal_MPa=p_int, Pexternal_MPa=p_store, totaltime_s=tot, steps=n,
+                                         EOS=eos, method=method, plotfig=False)
+                    except Exception as e:
+                        st.warning(f"R = {R * 1e6:g} µm, b = {bb * 1e6:g} µm: {type(e).__name__}: {e}")
+                        continue
+                    res = res.copy()
+                    # pressure and depth you would calculate from the density, at the trapping temperature
+                    pt, _, _ = call(pf.calculate_P_for_rho_T, EOS=eos, CO2_dens_gcm3=res["CO2_dens_gcm3"],
+                                    T_K=t_trap + 273.15)
+                    res["P at trapping T (MPa)"] = np.asarray(pt["P_MPa"], float)
+                    res["Deviation from entrapment P (%)"] = 100 - 100 * res["P at trapping T (MPa)"] / p_trap
+                    res["Apparent depth at trapping T (km)"] = _depth_from_P(res["P at trapping T (MPa)"], crust)
+                    res[f"Time ({unit})"] = res["Time(s)"] / TIME_UNITS[unit]
+                    res.insert(0, "Distance (µm)", f"{bb * 1e6:g}")
+                    res.insert(0, "Radius (µm)", f"{R * 1e6:g}")
+                    out.append(res)
+                    rows.append({"Radius (µm)": R * 1e6, "Distance (µm)": bb * 1e6,
+                                 "Density end (g/cm³)": res["CO2_dens_gcm3"].iloc[-1],
+                                 "Density change (%)": 100 * (res["CO2_dens_gcm3"].iloc[-1] - rho0) / rho0,
+                                 "Deviation from entrapment P (%)": res["Deviation from entrapment P (%)"].iloc[-1],
+                                 "Apparent depth (km)": res["Apparent depth at trapping T (km)"].iloc[-1],
+                                 "True entrapment depth (km)": d_trap})
+            bar.empty()
+        if out:
+            ss.rt_res = (pd.concat(out, ignore_index=True), pd.DataFrame(rows), unit,
+                         f"Trapped at {d_trap:g} km, {t_trap:g} °C; stored at {d_store:g} km, {t_store:g} °C for "
+                         f"{t_desc}; {EOS_NAMES[eos]}; {RK_METHODS[method]}; crust: {c_desc}")
+    if "rt_res" not in ss:
+        right.info("Set the reservoirs and inclusions, then run the models.")
+        return
+    res, summ, unit, desc = ss.rt_res
+    with right:
+        st.caption(desc)
+        st.dataframe(summ.style.format(precision=4), hide_index=True)
+        tc = f"Time ({unit})"
+        a, b = st.columns(2)
+        a.altair_chart(_line_chart(res, tc, "CO2_dens_gcm3", "Radius (µm)", tc, "CO₂ density (g/cm³)",
+                                   dash="Distance (µm)"), width="stretch")
+        b.altair_chart(_line_chart(res, tc, "Deviation from entrapment P (%)", "Radius (µm)", tc,
+                                   "Deviation from entrapment pressure (%)", dash="Distance (µm)"), width="stretch")
+        st.caption("Deviation: how much lower the pressure calculated from the density at the trapping temperature "
+                   "is than the true entrapment pressure. Colour: inclusion radius; line style: distance to "
+                   "defect.")
+        with st.expander("All steps"):
+            st.dataframe(res, hide_index=True)
+        st.download_button("Download (Excel)", to_excel({"Summary": summ, "All_steps": res}),
+                           file_name="FI_stretching_stalling.xlsx", type="primary", key="rt_dl")
+
+
+
+# %% ----------------------------------------------------------------
+# H2O in glasses (Example 4a): area of the H2O peak (~3550 cm-1) relative to the silicate peaks (~300-1250 cm-1),
+# with DiadFit's fit_area_for_silicate_region / fit_area_for_water_region.
+
+H2O_PAGES = {"H₂O and silicate peak areas": "h2o_areas"}
+SIL_PRESETS = {
+    "Basalt (Schiavi et al. 2018)": "sil_bck_pos_Schiavi_basalt",
+    "Basanite (Schiavi et al. 2018)": "sil_bck_pos_Schiavi_basanite",
+    "Andesite (Schiavi et al. 2018)": "sil_bck_pos_Schiavi_andesite",
+    "Rhyolite (Schiavi et al. 2018)": "sil_bck_pos_Schiavi_rhyolite",
+}
+SIL_WINDOWS = (("Low", "h2_lo", "lower_range_sil"), ("Mid 1", "h2_m1", "mid_range1_sil"),
+               ("Mid 2", "h2_m2", "mid_range2_sil"), ("High", "h2_up", "upper_range_sil"))
+
+
+H2O_EXAMPLE_NAME = "ETFS_OL39_MI7_50X_GLASS.txt"
+# Example 4a's glass spectrum (two tab-separated columns, no header)
+H2O_EXAMPLE_TXT = """\
+141.690140	4784.763
+146.617945	4772.446
+151.543265	4781.007
+156.466102	4759.130
+161.386455	4728.442
+166.304326	4640.978
+171.219714	4577.453
+176.132620	4565.941
+181.043044	4575.883
+185.950987	4575.633
+190.856449	4584.779
+195.759431	4537.399
+200.659933	4439.265
+205.557956	4389.947
+210.453500	4331.399
+215.346565	4312.324
+220.237153	4268.269
+225.125263	4241.307
+230.010896	4185.477
+234.894053	4138.517
+239.774734	4068.338
+244.652940	4034.923
+249.528671	3998.961
+254.401927	3997.532
+259.272711	3960.348
+264.141021	3982.881
+269.006858	3993.440
+273.870224	3960.382
+278.731119	3947.860
+283.589542	3918.915
+288.445496	3896.779
+293.298980	3851.502
+298.149996	3825.285
+302.998543	3779.648
+307.844623	3778.687
+312.688235	3758.777
+317.529382	3740.065
+322.368062	3730.369
+327.204278	3699.851
+332.038030	3679.803
+336.869318	3688.271
+341.698143	3699.918
+346.524506	3699.173
+351.348408	3701.910
+356.169848	3695.571
+360.988829	3669.364
+365.805350	3686.008
+370.619413	3660.044
+375.431018	3623.410
+380.240166	3595.476
+385.046858	3578.304
+389.851093	3558.956
+394.652875	3549.735
+399.452202	3554.331
+404.249076	3535.521
+409.043497	3572.511
+413.835467	3565.001
+418.624985	3596.072
+423.412054	3637.583
+428.196673	3630.806
+432.978845	3648.640
+437.758568	3671.966
+442.535845	3666.788
+447.310675	3665.166
+452.083061	3662.068
+456.853002	3649.930
+461.620500	3642.124
+466.385556	3634.861
+471.148170	3605.960
+475.908343	3615.342
+480.666076	3604.663
+485.421370	3636.090
+490.174226	3639.827
+494.924645	3652.541
+499.672627	3669.032
+504.418175	3658.901
+509.161287	3667.751
+513.901966	3660.680
+518.640213	3664.804
+523.376028	3665.508
+528.109412	3627.857
+532.840366	3601.715
+537.568892	3571.484
+542.294989	3548.097
+547.018660	3508.336
+551.739905	3487.544
+556.458724	3479.634
+561.175120	3448.790
+565.889093	3440.647
+570.600643	3434.506
+575.309773	3399.349
+580.016482	3379.989
+584.720773	3347.364
+589.422645	3322.281
+594.122101	3248.316
+598.819140	3166.187
+603.513765	3097.667
+608.205976	3032.778
+612.895773	2992.191
+617.583159	2919.207
+622.268134	2877.362
+626.950700	2826.531
+631.630856	2828.152
+636.308605	2774.425
+640.983947	2760.194
+645.656884	2764.346
+650.327417	2762.745
+654.995546	2758.307
+659.661273	2797.139
+664.324598	2799.692
+668.985524	2829.933
+673.644051	2802.582
+678.300180	2797.575
+682.953911	2745.531
+687.605248	2732.443
+692.254189	2715.449
+696.900738	2684.960
+701.544894	2644.807
+706.186659	2642.219
+710.826033	2611.735
+715.463019	2603.725
+720.097617	2584.517
+724.729829	2569.277
+729.359655	2560.785
+733.987097	2535.849
+738.612155	2528.909
+743.234832	2500.037
+747.855128	2478.415
+752.473044	2453.018
+757.088582	2421.709
+761.701742	2388.740
+766.312526	2370.921
+770.920936	2343.903
+775.526971	2311.979
+780.130634	2291.956
+784.731926	2267.743
+789.330847	2286.055
+793.927400	2265.930
+798.521585	2258.782
+803.113403	2248.664
+807.702856	2255.405
+812.289945	2253.060
+816.874671	2267.160
+821.457036	2259.574
+826.037040	2279.483
+830.614685	2279.800
+835.189972	2325.253
+839.762903	2351.871
+844.333478	2379.949
+848.901698	2403.249
+853.467566	2444.278
+858.031083	2478.610
+862.592248	2514.595
+867.151065	2564.085
+871.707534	2605.467
+876.261656	2661.928
+880.813432	2695.445
+885.362865	2725.144
+889.909955	2752.690
+894.454703	2828.275
+898.997112	2829.886
+903.537181	2878.123
+908.074912	2879.406
+912.610307	2901.265
+917.143368	2919.259
+921.674094	2924.177
+926.202488	2938.774
+930.728551	2950.087
+935.252284	2967.393
+939.773688	3002.277
+944.292765	3002.667
+948.809517	3025.809
+953.323943	3055.685
+957.836047	3081.693
+962.345828	3086.682
+966.853289	3094.953
+971.358431	3130.346
+975.861255	3155.324
+980.361762	3158.872
+984.859954	3179.251
+989.355832	3195.508
+993.849397	3235.869
+998.340651	3238.883
+1002.829595	3231.388
+1007.316231	3176.101
+1011.800560	3145.727
+1016.282582	3086.308
+1020.762301	3009.490
+1025.239716	2939.596
+1029.714829	2893.383
+1034.187642	2829.188
+1038.658156	2765.343
+1043.126373	2699.316
+1047.592293	2676.503
+1052.055918	2643.271
+1056.517250	2600.072
+1060.976290	2537.372
+1065.433039	2505.767
+1069.887498	2453.920
+1074.339670	2392.604
+1078.789555	2327.704
+1083.237155	2297.320
+1087.682471	2217.525
+1092.125505	2167.178
+1096.566257	2111.987
+1101.004730	2055.761
+1105.440925	2004.162
+1109.874843	1961.495
+1114.306486	1907.590
+1118.735855	1868.515
+1123.162951	1833.103
+1127.587776	1798.137
+1132.010331	1755.608
+1136.430618	1758.027
+1140.848637	1721.676
+1145.264392	1704.555
+1149.677882	1665.848
+1154.089110	1635.234
+1158.498076	1609.385
+1162.904783	1596.223
+1167.309231	1572.574
+1171.711422	1544.333
+1176.111358	1538.348
+1180.509039	1526.096
+1184.904468	1527.229
+1189.297646	1503.172
+1193.688574	1493.514
+1198.077253	1476.091
+1202.463686	1460.053
+1206.847873	1470.244
+1211.229816	1469.418
+1215.609516	1459.641
+1219.986976	1438.595
+1224.362195	1436.361
+1228.735177	1433.512
+1233.105921	1423.153
+1237.474431	1411.925
+1241.840706	1394.798
+1246.204749	1383.130
+1250.566561	1399.004
+1254.926143	1383.181
+1259.283497	1401.146
+1263.638625	1385.318
+1267.991527	1362.768
+1272.342206	1368.860
+1276.690663	1369.021
+1281.036899	1370.430
+1285.380915	1369.099
+1289.722714	1376.174
+1294.062296	1357.674
+1298.399664	1365.875
+1302.734818	1370.502
+1307.067760	1374.180
+1311.398491	1360.335
+1315.727014	1364.002
+1320.053329	1364.010
+1324.377438	1365.920
+1328.699342	1360.170
+1333.019043	1363.796
+1337.336543	1363.368
+1341.651842	1373.999
+1345.964943	1359.173
+1350.275847	1374.145
+1354.584555	1369.161
+1358.891068	1368.358
+1363.195389	1366.565
+1367.497519	1370.702
+1371.797459	1363.756
+1376.095210	1378.496
+1380.390775	1570.488
+1384.684154	1506.414
+1388.975350	1428.393
+1393.264363	1399.308
+1397.551196	1362.656
+1401.835849	1367.342
+1406.118324	1366.295
+1410.398623	1364.931
+1414.676747	1366.694
+1418.952697	1380.335
+1423.226476	1389.436
+1427.498084	1374.634
+1431.767524	1377.769
+1436.034796	1373.727
+1440.299902	1376.541
+1444.562843	1382.487
+1448.823622	1388.694
+1453.082239	1388.761
+1457.338696	1387.463
+1461.592995	1378.760
+1465.845137	1386.727
+1470.095124	1378.466
+1474.342957	1374.309
+1478.588637	1384.316
+1482.832166	1379.671
+1487.073546	1363.978
+1491.312778	1371.600
+1495.549863	1367.072
+1499.784804	1385.919
+1504.017601	1382.056
+1508.248256	1387.191
+1512.476771	1393.678
+1516.703147	1376.952
+1520.927386	1380.484
+1525.149489	1373.851
+1529.369457	1375.001
+1533.587292	1364.762
+1537.802996	1368.191
+1542.016571	1362.656
+1546.228016	1366.594
+1550.437335	1360.289
+1554.644529	1357.671
+1558.849599	1366.399
+1563.052546	1349.350
+1567.253373	1355.001
+1571.452080	1348.767
+1575.648669	1357.075
+1579.843142	1354.241
+1584.035501	1340.984
+1588.225746	1358.207
+1592.413879	1363.871
+1596.599902	1366.460
+1600.783816	1335.732
+1604.965623	1340.109
+1609.145324	1371.544
+1613.322921	1363.601
+1617.498415	1364.244
+1621.671808	1365.735
+1625.843101	1357.519
+1630.012296	1356.300
+1634.179395	1348.046
+1638.344398	1349.764
+1642.507307	1340.333
+1646.668124	1336.677
+1650.826851	1343.870
+1654.983488	1340.198
+1659.138038	1336.661
+1663.290501	1341.604
+1667.440880	1337.889
+1671.589176	1328.250
+1675.735390	1337.829
+1679.879524	1332.832
+1684.021579	1335.183
+1688.161558	1325.539
+1692.299460	1321.935
+1696.435289	1321.057
+1700.569045	1320.015
+1704.700729	1311.809
+1708.830345	1321.581
+1712.957892	1301.576
+1717.083372	1282.168
+1721.206788	1276.548
+1725.328139	1277.231
+1729.447429	1283.657
+1733.564658	1284.679
+1737.679829	1293.459
+1741.792941	1300.407
+1745.903998	1306.089
+1750.013000	1311.438
+1754.119949	1316.556
+1758.224846	1303.824
+1762.327693	1311.647
+1766.428492	1311.513
+1770.527244	1311.021
+1774.623950	1301.800
+1778.718612	1300.556
+1782.811231	1288.837
+1786.901810	1301.230
+1790.990349	1284.121
+1795.076850	1284.552
+1799.161314	1285.016
+1803.243743	1294.251
+1807.324139	1294.901
+1811.402502	1289.305
+1815.478835	1285.074
+1819.553139	1296.179
+1823.625415	1296.498
+1827.695666	1290.537
+1831.763891	1292.666
+1835.830094	1295.467
+1839.894274	1286.405
+1843.956435	1285.441
+1848.016577	1285.780
+1852.074702	1284.811
+1856.130811	1278.703
+1860.184906	1287.556
+1864.236989	1286.339
+1868.287060	1274.193
+1872.335122	1279.785
+1876.381175	1283.717
+1880.425221	1283.109
+1884.467263	1280.777
+1888.507300	1284.822
+1892.545335	1286.426
+1896.581370	1288.051
+1900.615405	1285.283
+1904.647442	1295.820
+1908.677483	1293.277
+1912.705529	1293.629
+1916.731582	1292.932
+1920.755643	1281.525
+1924.777713	1289.125
+1928.797794	1280.086
+1932.815888	1290.028
+1936.831996	1289.374
+1940.846119	1276.994
+1944.858260	1274.230
+1948.868418	1282.264
+1952.876597	1281.319
+1956.882797	1273.643
+1960.887020	1279.651
+1964.889267	1279.365
+1968.889540	1290.173
+1972.887840	1285.530
+1976.884169	1293.763
+1980.878528	1292.926
+1984.870918	1288.454
+1988.861342	1287.193
+1992.849801	1291.383
+1996.836295	1301.811
+2000.820827	1285.764
+2004.803398	1300.048
+2008.784009	1286.577
+2012.762662	1288.996
+2016.739359	1287.143
+2020.714100	1287.329
+2024.686888	1284.906
+2028.657723	1278.994
+2032.626608	1288.276
+2036.593543	1277.994
+2040.558530	1275.171
+2044.521571	1279.819
+2048.482667	1271.694
+2052.441819	1280.921
+2056.399030	1281.298
+2060.354299	1284.667
+2064.307629	1273.254
+2068.259022	1281.541
+2072.208478	1277.874
+2076.156000	1284.161
+2080.101588	1277.363
+2084.045244	1264.784
+2087.986969	1272.804
+2091.926766	1276.958
+2095.864635	1277.104
+2099.800577	1268.864
+2103.734595	1266.138
+2107.666689	1271.712
+2111.596862	1280.192
+2115.525114	1255.538
+2119.451447	1267.149
+2123.375863	1271.120
+2127.298362	1271.264
+2131.218947	1266.240
+2135.137618	1270.356
+2139.054378	1276.669
+2142.969227	1256.204
+2146.882167	1275.657
+2150.793199	1260.782
+2154.702326	1256.211
+2158.609547	1252.232
+2162.514866	1256.253
+2166.418282	1255.081
+2170.319798	1254.638
+2174.219415	1250.325
+2178.117134	1253.678
+2182.012958	1256.533
+2185.906886	1249.072
+2189.798921	1237.981
+2193.689064	1255.784
+2197.577316	1254.919
+2201.463680	1246.047
+2205.348155	1245.546
+2209.230744	1250.530
+2213.111449	1255.087
+2216.990270	1253.615
+2220.867209	1253.203
+2224.742267	1259.416
+2228.615446	1251.849
+2232.486747	1251.111
+2236.356171	1249.931
+2240.223721	1246.936
+2244.089396	1250.647
+2247.953200	1240.567
+2251.815133	1241.619
+2255.675196	1230.681
+2259.533391	1239.451
+2263.389719	1233.884
+2267.244182	1229.568
+2271.096782	1230.913
+2274.947518	1234.814
+2278.796394	1238.475
+2282.643410	1250.727
+2286.488567	1244.176
+2290.331868	1244.941
+2294.173313	1236.668
+2298.012903	1245.836
+2301.850641	1245.175
+2305.686528	1239.870
+2309.520564	1241.238
+2313.352752	1250.344
+2317.183092	1241.366
+2321.011587	1238.891
+2324.838237	1243.093
+2328.663044	1232.448
+2332.486009	1248.291
+2336.307133	1232.911
+2340.126419	1230.345
+2343.943867	1234.499
+2347.759478	1240.624
+2351.573255	1226.872
+2355.385198	1234.454
+2359.195309	1240.761
+2363.003588	1237.354
+2366.810039	1233.723
+2370.614661	1236.264
+2374.417456	1234.923
+2378.218426	1230.959
+2382.017572	1231.212
+2385.814896	1231.496
+2389.610397	1234.701
+2393.404079	1231.988
+2397.195942	1231.122
+2400.985988	1231.214
+2404.774218	1230.703
+2408.560633	1228.699
+2412.345235	1230.983
+2416.128025	1228.396
+2419.909005	1232.528
+2423.688175	1219.259
+2427.465537	1224.002
+2431.241093	1224.213
+2435.014844	1226.363
+2438.786790	1236.693
+2442.556934	1238.580
+2446.325277	1240.068
+2450.091820	1235.350
+2453.856565	1241.638
+2457.619512	1233.276
+2461.380663	1230.602
+2465.140020	1227.304
+2468.897584	1226.561
+2472.653355	1232.190
+2476.407336	1230.842
+2480.159528	1230.157
+2483.909932	1254.044
+2487.658549	1224.072
+2491.405381	1220.546
+2495.150429	1227.152
+2498.893694	1230.552
+2502.635178	1224.165
+2506.374882	1229.211
+2510.112807	1228.895
+2513.848954	1229.788
+2517.583326	1222.832
+2521.315923	1235.553
+2525.046746	1239.557
+2528.775797	1230.336
+2532.503077	1236.457
+2536.228588	1229.444
+2539.952330	1223.183
+2543.674305	1231.349
+2547.394515	1236.560
+2551.112960	1221.242
+2554.829643	1225.216
+2558.544563	1222.235
+2562.257723	1217.348
+2565.969123	1221.833
+2569.678766	1215.298
+2573.386652	1213.948
+2577.092783	1218.470
+2580.797160	1218.311
+2584.499784	1219.638
+2588.200656	1222.375
+2591.899779	1221.021
+2595.597152	1219.369
+2599.292778	1229.018
+2602.986657	1229.887
+2606.678791	1234.978
+2610.369182	1220.038
+2614.057830	1212.529
+2617.744737	1230.667
+2621.429904	1234.436
+2625.113332	1223.835
+2628.795022	1222.181
+2632.474977	1225.509
+2636.153196	1217.401
+2639.829682	1226.971
+2643.504436	1224.151
+2647.177458	1216.777
+2650.848751	1216.666
+2654.518315	1223.583
+2658.186152	1225.847
+2661.852262	1219.265
+2665.516648	1219.390
+2669.179310	1221.848
+2672.840250	1226.181
+2676.499469	1220.108
+2680.156968	1223.553
+2683.812749	1217.792
+2687.466812	1221.660
+2691.119160	1214.658
+2694.769792	1229.744
+2698.418711	1229.692
+2702.065918	1227.196
+2705.711413	1228.760
+2709.355199	1230.357
+2712.997276	1223.391
+2716.637646	1222.191
+2720.276309	1218.188
+2723.913268	1214.732
+2727.548523	1218.194
+2731.182076	1219.190
+2734.813928	1222.835
+2738.444079	1217.761
+2742.072532	1220.361
+2745.699288	1218.736
+2749.324347	1227.960
+2752.947711	1234.882
+2756.569381	1239.196
+2760.189359	1232.035
+2763.807645	1239.073
+2767.424242	1236.568
+2771.039149	1225.675
+2774.652369	1237.340
+2778.263902	1226.683
+2781.873749	1230.691
+2785.481913	1234.274
+2789.088394	1225.197
+2792.693193	1222.984
+2796.296312	1219.668
+2799.897752	1227.983
+2803.497514	1216.700
+2807.095598	1223.341
+2810.692008	1218.203
+2814.286743	1209.840
+2817.879804	1217.022
+2821.471194	1219.281
+2825.060913	1226.614
+2828.648962	1215.680
+2832.235343	1226.411
+2835.820057	1220.296
+2839.403104	1220.455
+2842.984487	1227.642
+2846.564206	1236.727
+2850.142263	1231.829
+2853.718659	1237.131
+2857.293394	1243.784
+2860.866471	1233.214
+2864.437890	1236.930
+2868.007653	1244.440
+2871.575760	1244.690
+2875.142213	1236.726
+2878.707013	1239.932
+2882.270162	1242.177
+2885.831660	1242.043
+2889.391508	1256.557
+2892.949708	1256.300
+2896.506261	1244.002
+2900.061169	1260.238
+2903.614431	1255.182
+2907.166050	1253.509
+2910.716027	1261.257
+2914.264362	1249.876
+2917.811058	1258.629
+2921.356115	1255.665
+2924.899533	1254.392
+2928.441316	1252.381
+2931.981463	1260.490
+2935.519976	1254.457
+2939.056856	1265.372
+2942.592103	1261.530
+2946.125721	1265.166
+2949.657708	1276.231
+2953.188067	1262.828
+2956.716799	1265.858
+2960.243905	1267.366
+2963.769386	1269.104
+2967.293243	1267.988
+2970.815478	1263.163
+2974.336091	1268.965
+2977.855083	1291.819
+2981.372457	1283.993
+2984.888212	1290.945
+2988.402350	1289.348
+2991.914873	1282.626
+2995.425781	1285.879
+2998.935075	1284.432
+3002.442758	1276.906
+3005.948829	1288.243
+3009.453289	1291.516
+3012.956141	1285.367
+3016.457386	1284.296
+3019.957023	1278.420
+3023.455055	1285.387
+3026.951483	1282.169
+3030.446307	1280.335
+3033.939529	1283.147
+3037.431150	1285.804
+3040.921171	1292.549
+3044.409594	1288.194
+3047.896419	1294.893
+3051.381647	1281.184
+3054.865280	1296.527
+3058.347319	1292.137
+3061.827764	1299.309
+3065.306618	1291.404
+3068.783880	1320.157
+3072.259553	1336.355
+3075.733637	1353.204
+3079.206134	1367.330
+3082.677044	1363.730
+3086.146369	1367.427
+3089.614109	1372.426
+3093.080267	1348.899
+3096.544842	1340.026
+3100.007837	1331.810
+3103.469252	1320.448
+3106.929088	1319.947
+3110.387346	1311.036
+3113.844028	1306.881
+3117.299135	1309.072
+3120.752668	1299.320
+3124.204627	1296.172
+3127.655014	1309.633
+3131.103831	1308.485
+3134.551077	1304.277
+3137.996755	1310.139
+3141.440865	1322.801
+3144.883408	1297.364
+3148.324386	1304.163
+3151.763800	1314.907
+3155.201650	1311.029
+3158.637939	1316.561
+3162.072666	1318.302
+3165.505833	1324.344
+3168.937441	1326.140
+3172.367491	1329.065
+3175.795985	1329.050
+3179.222923	1321.429
+3182.648306	1326.376
+3186.072136	1330.855
+3189.494413	1332.642
+3192.915140	1319.504
+3196.334315	1325.954
+3199.751942	1337.026
+3203.168021	1339.589
+3206.582552	1339.921
+3209.995538	1348.667
+3213.406979	1347.527
+3216.816876	1355.640
+3220.225230	1350.879
+3223.632043	1359.528
+3227.037315	1356.750
+3230.441048	1367.502
+3233.843242	1363.062
+3237.243899	1368.916
+3240.643020	1379.889
+3244.040605	1377.758
+3247.436656	1376.358
+3250.831175	1381.065
+3254.224161	1384.878
+3257.615616	1386.925
+3261.005542	1374.050
+3264.393938	1378.116
+3267.780807	1379.565
+3271.166149	1389.816
+3274.549966	1382.358
+3277.932258	1385.928
+3281.313026	1395.743
+3284.692272	1393.590
+3288.069997	1401.064
+3291.446201	1398.119
+3294.820886	1419.455
+3298.194053	1411.539
+3301.565702	1416.767
+3304.935836	1428.917
+3308.304454	1434.700
+3311.671558	1431.556
+3315.037150	1435.407
+3318.401229	1449.525
+3321.763798	1441.158
+3325.124857	1445.684
+3328.484407	1446.232
+3331.842449	1460.647
+3335.198985	1465.714
+3338.554015	1457.665
+3341.907540	1466.639
+3345.259562	1478.031
+3348.610081	1466.996
+3351.959099	1482.635
+3355.306616	1485.517
+3358.652635	1485.191
+3361.997154	1494.853
+3365.340177	1504.133
+3368.681703	1502.932
+3372.021734	1511.234
+3375.360271	1521.867
+3378.697315	1530.452
+3382.032866	1537.123
+3385.366927	1537.784
+3388.699497	1552.717
+3392.030579	1558.457
+3395.360172	1552.220
+3398.688279	1566.865
+3402.014899	1568.654
+3405.340035	1577.289
+3408.663687	1574.509
+3411.985856	1572.596
+3415.306543	1582.714
+3418.625750	1587.440
+3421.943477	1586.515
+3425.259725	1586.135
+3428.574496	1600.754
+3431.887789	1608.564
+3435.199608	1606.562
+3438.509951	1612.594
+3441.818821	1616.697
+3445.126219	1627.535
+3448.432145	1630.383
+3451.736600	1634.800
+3455.039586	1650.123
+3458.341104	1653.498
+3461.641154	1666.725
+3464.939738	1686.675
+3468.236856	1690.338
+3471.532510	1689.424
+3474.826700	1703.079
+3478.119429	1699.398
+3481.410696	1699.922
+3484.700502	1710.536
+3487.988849	1713.744
+3491.275739	1730.532
+3494.561170	1715.509
+3497.845146	1729.649
+3501.127666	1741.958
+3504.408732	1729.744
+3507.688345	1752.599
+3510.966506	1764.132
+3514.243216	1773.803
+3517.518475	1759.392
+3520.792285	1789.207
+3524.064647	1794.284
+3527.335562	1793.309
+3530.605031	1822.140
+3533.873055	1821.508
+3537.139635	1829.555
+3540.404771	1822.216
+3543.668466	1843.908
+3546.930719	1849.669
+3550.191533	1858.178
+3553.450907	1866.265
+3556.708843	1857.271
+3559.965343	1847.724
+3563.220406	1868.849
+3566.474034	1860.756
+3569.726228	1881.152
+3572.976989	1857.427
+3576.226318	1865.378
+3579.474216	1859.254
+3582.720685	1858.136
+3585.965724	1860.068
+3589.209335	1855.540
+3592.451519	1855.072
+3595.692277	1841.394
+3598.931610	1837.844
+3602.169519	1817.765
+3605.406006	1807.474
+3608.641070	1800.400
+3611.874713	1792.446
+3615.106936	1770.158
+3618.337740	1759.670
+3621.567127	1721.859
+3624.795096	1699.042
+3628.021649	1691.444
+3631.246787	1660.599
+3634.470512	1620.445
+3637.692823	1607.462
+3640.913722	1576.421
+3644.133211	1542.046
+3647.351289	1520.471
+3650.567958	1489.876
+3653.783220	1456.072
+3656.997074	1426.863
+3660.209522	1410.213
+3663.420566	1387.745
+3666.630205	1357.754
+3669.838441	1335.795
+3673.045276	1323.019
+3676.250709	1300.629
+3679.454742	1283.278
+3682.657376	1273.173
+3685.858612	1263.753
+3689.058452	1233.015
+3692.256895	1231.681
+3695.453943	1214.790
+3698.649597	1214.862
+3701.843858	1200.244
+3705.036727	1199.869
+3708.228204	1199.988
+3711.418292	1182.593
+3714.606991	1174.183
+3717.794301	1178.418
+3720.980225	1167.271
+3724.164762	1160.930
+3727.347915	1154.632
+3730.529683	1151.942
+3733.710068	1146.113
+3736.889071	1149.958
+3740.066693	1156.857
+3743.242934	1145.533
+3746.417797	1145.474
+3749.591281	1144.562
+3752.763389	1140.387
+3755.934120	1141.886
+3759.103476	1150.650
+3762.271457	1136.282
+3765.438066	1139.661
+3768.603302	1139.062
+3771.767167	1143.106
+3774.929662	1139.273
+3778.090788	1139.708
+3781.250546	1147.735
+3784.408936	1140.714
+3787.565960	1139.506
+3790.721619	1138.188
+3793.875914	1130.682
+3797.028845	1133.219
+3800.180414	1139.721
+3803.330622	1136.906
+3806.479470	1130.968
+3809.626958	1133.885
+3812.773088	1136.852
+3815.917861	1126.123
+3819.061278	1131.593
+3822.203339	1138.519
+3825.344046	1128.626
+3828.483400	1131.641
+3831.621401	1128.766
+3834.758051	1132.257
+3837.893351	1131.403
+3841.027301	1134.379
+3844.159903	1127.925
+3847.291158	1129.057
+3850.421067	1129.941
+3853.549630	1133.315
+3856.676848	1140.606
+3859.802724	1130.985
+3862.927257	1139.494
+3866.050448	1128.451
+3869.172300	1133.561
+3872.292812	1131.551
+3875.411985	1139.276
+3878.529822	1133.893
+3881.646321	1132.410
+3884.761486	1129.078
+3887.875316	1129.125
+3890.987813	1131.586
+3894.098977	1126.759
+3897.208810	1130.141
+3900.317313	1135.115
+3903.424486	1126.161
+3906.530331	1123.435
+3909.634848	1132.163
+3912.738040	1128.120
+3915.839905	1125.982
+3918.940447	1131.648
+3922.039665	1133.520
+3925.137560	1133.353
+3928.234135	1135.769
+3931.329389	1136.884
+3934.423323	1135.041
+3937.515939	1134.576
+3940.607238	1134.740
+3943.697221	1135.930
+3946.785888	1136.292
+3949.873241	1136.696
+3952.959280	1133.866
+3956.044007	1134.685
+3959.127423	1134.355
+3962.209528	1131.237
+3965.290325	1126.934
+3968.369812	1132.143
+3971.447993	1126.697
+3974.524867	1136.518
+3977.600436	1138.245
+3980.674701	1131.113
+3983.747662	1128.770
+3986.819322	1135.385
+3989.889680	1131.047
+3992.958737	1137.624
+3996.026496	1138.021
+3999.092956	1136.488
+4002.158119	1137.038
+4005.221986	1141.312
+4008.284558	1132.892
+4011.345835	1136.779
+4014.405820	1141.503
+4017.464512	1143.120
+4020.521913	1143.573
+4023.578024	1141.154
+4026.632846	1139.797
+4029.686380	1149.583
+4032.738627	1143.588
+4035.789588	1150.046
+4038.839264	1146.710
+4041.887656	1135.872
+4044.934765	1146.411
+4047.980592	1136.411
+4051.025138	1139.974
+4054.068404	1150.909
+4057.110391	1144.122
+4060.151101	1147.376
+4063.190533	1143.494
+4066.228690	1159.137
+4069.265572	1149.568
+4072.301180	1155.729
+4075.335516	1151.896
+4078.368579	1159.147
+4081.400373	1160.967
+4084.430896	1167.273
+4087.460151	1168.944
+4090.488138	1169.970
+4093.514859	1170.342
+4096.540314	1181.750
+"""
+
+
+def _use_example4a_settings():
+    """Example 4a's settings for its glass: basalt windows with mid 2 at 770-810, degree 4, H2O lower 2500-2750."""
+    ss.h2_preset = "Basalt (Schiavi et al. 2018)"
+    _apply_sil_preset()
+    ss.h2_m2_lo, ss.h2_m2_hi = 770.0, 810.0
+    ss.h2_npoly_sil = 4
+    ss.h2_wl_lo, ss.h2_wl_hi = 2500.0, 2750.0
+    ss.h2_wu_lo, ss.h2_wu_hi = 3750.0, 4100.0
+    ss.h2_npoly_w = 3
+
+
+def _sil_preset_values(name):
+    cfg = getattr(pf, SIL_PRESETS[name])()
+    return {f: getattr(cfg, f) for f in ("lower_range_sil", "mid_range1_sil", "mid_range2_sil", "upper_range_sil",
+                                         "N_poly_sil", "sigma_sil")}
+
+
+def _apply_sil_preset():
+    v = _sil_preset_values(ss.h2_preset)
+    for _, key, field in SIL_WINDOWS:
+        lo, hi = v[field]
+        if np.isfinite(lo) and np.isfinite(hi):
+            ss[key + "_lo"], ss[key + "_hi"] = float(lo), float(hi)
+    ss.h2_use_m2 = bool(np.all(np.isfinite(v["mid_range2_sil"])))
+    ss.h2_npoly_sil = int(v["N_poly_sil"])
+    ss.h2_sigma_sil = float(v["sigma_sil"])
+
+
+def _h2o_files():
+    """Spectra for this page: uploaded here, or the ones loaded under Data. Returns (folder, files, filetype)."""
+    opts = ["Upload spectra", "Example 4a glass"] + (["Spectra loaded under Data"] if ss.get("files") else [])
+    src = st.radio("Spectra", opts, horizontal=True, key="h2_src")
+    if src == "Example 4a glass":
+        folder = workspace() / "H2O_example"
+        folder.mkdir(exist_ok=True)
+        f = folder / H2O_EXAMPLE_NAME
+        if not f.exists():
+            f.write_text(H2O_EXAMPLE_TXT)
+        st.button("Use Example 4a's settings", key="h2_ex4a", on_click=_use_example4a_settings,
+                  help="Basalt windows with the second middle window at 770–810 cm⁻¹ and a degree-4 polynomial; "
+                       "H₂O lower background 2500–2750 cm⁻¹. Gives H₂O / HW = 1.036, as in the notebook.")
+        return str(folder), [H2O_EXAMPLE_NAME], "headless_txt"
+    if src == "Upload spectra":
+        folder = workspace() / "H2O"
+        folder.mkdir(exist_ok=True)
+        ups = st.file_uploader("Glass spectra (.txt or .csv; covering ~200–4200 cm⁻¹)", type=["txt", "csv"],
+                               accept_multiple_files=True, key="h2_up")
+        names = []
+        for u in ups or []:
+            target = folder / Path(u.name).name
+            data = u.getvalue()
+            if not target.exists() or target.read_bytes() != data:
+                target.write_bytes(data)
+            names.append(target.name)
+        for old in folder.iterdir():  # files removed from the uploader
+            if old.is_file() and old.name not in names:
+                old.unlink()
+        files = sorted(names)
+        found = {detect_filetype(str(folder / f)) for f in files[:10]} - {None}
+        guess = found.pop() if len(found) == 1 else "headless_txt"
+        ft = st.selectbox("File type", FILETYPES, index=FILETYPES.index(guess), key=f"h2_ft_{guess}",
+                          help=FILETYPE_HELP)
+        return str(folder), files, ft
+    s = settings()
+    c1, c2 = st.columns(2)
+    inc = c1.text_input("File names contain", "", key="h2_inc")
+    exc = c2.text_input("But not", "Ne, NE, nodiad", key="h2_exc")
+    return spectra_path(), select_names(ss.files, inc, exc), s["filetype"]
+
+
+def _h2o_fit(path, fname, filetype, sil_kw, fit_sil, ex_sil, wat_kw, ex_wat, plot):
+    xy = pf.get_data(path=path, filename=fname, filetype=filetype)
+    xy = np.asarray(xy, float)
+    sil_cfg = pf.sil_bck_pos_Schiavi_basalt(**sil_kw)
+    df_sil, f1, _ = call(pf.fit_area_for_silicate_region, _dpi=70, path=path, filename=fname, Spectra=xy,
+                         config1=sil_cfg, exclude_range1_sil=ex_sil[0] if ex_sil else None,
+                         exclude_range2_sil=ex_sil[1] if len(ex_sil) > 1 else None, plot_figure=plot,
+                         fit_sil=fit_sil, dpi=60)
+    wat_cfg = pf.water_bck_pos(**wat_kw)
+    df_w, f2, _ = call(pf.fit_area_for_water_region, _dpi=70, path=path, filename=fname, Spectra=xy,
+                       config1=wat_cfg, exclude_range1_water=ex_wat[0] if ex_wat else None,
+                       exclude_range2_water=ex_wat[1] if len(ex_wat) > 1 else None, plot_figure=plot, dpi=60)
+    combo = pf.stitch_dataframes_together(df_sil=df_sil, df_water=df_w, MI_file=fname)
+    combo["HW_to_LW_ratio_Trapezoid"] = combo["HW_Silicate_Trapezoid_Area"] / combo["LW_Silicate_Trapezoid_Area"]
+    combo["HW_to_LW_ratio_Simpson"] = combo["HW_Silicate_Simpson_Area"] / combo["LW_Silicate_Simpson_Area"]
+    return combo, f1 + f2, xy
+
+
+def page_h2o(name):
+    st.header(name)
+    st.caption("H₂O in glasses and melt inclusions from Raman: the area under the H₂O peak relative to the "
+               "silicate peaks, with DiadFit (Example 4a). Calibrate the ratio against standards to get H₂O in wt%.")
+    globals()[H2O_PAGES[name]]()
+
+
+def h2o_areas():
+    ss.setdefault("h2_preset", list(SIL_PRESETS)[0])
+    if "h2_lo_lo" not in ss:
+        _apply_sil_preset()
+    left, right = st.columns([1, 1.5], gap="large")
+    with left:
+        path, files, ft = _h2o_files()
+        if not files:
+            st.info("Upload one or more glass spectra to start.")
+            return
+        st.caption(f"{len(files)} spectra.")
+        st.subheader("Silicate region")
+        st.selectbox("Starting windows", list(SIL_PRESETS), key="h2_preset", on_change=_apply_sil_preset,
+                     help="Background windows for the silicate region from Schiavi et al. (2018), as stored in "
+                          "DiadFit. Choosing one resets the windows below.")
+        use_m2 = st.checkbox("Use the second middle window", key="h2_use_m2",
+                             help="Without it, HW runs from the first middle window to the high window and there is "
+                                  "no MW area (as in DiadFit's basanite settings).")
+        sil_kw = {}
+        for label, key, field in SIL_WINDOWS:
+            if field == "mid_range2_sil" and not use_m2:
+                sil_kw[field] = (np.nan, np.nan)
+                continue
+            sil_kw[field] = pair(f"{label} background (cm⁻¹)", (ss[key + "_lo"], ss[key + "_hi"]), key)
+        a, b, c = st.columns(3)
+        sil_kw["N_poly_sil"] = int(a.number_input("Polynomial degree", min_value=1, max_value=8, key="h2_npoly_sil"))
+        sil_kw["sigma_sil"] = float(b.number_input("Outlier σ", min_value=0.5, step=0.5, key="h2_sigma_sil",
+                                                   help="Background points further than this many σ from the "
+                                                        "others are ignored."))
+        fit_sil = c.selectbox("Background", ["poly", "spline"], key="h2_fit_sil",
+                              format_func={"poly": "Polynomial", "spline": "Spline"}.get)
+        ex_sil = parse_ranges(st.text_input("Exclude ranges (cm⁻¹)", "", key="h2_ex_sil",
+                                            help="E.g. a host olivine peak or a spike: 820-860"))
+        st.caption("LW = low window to mid 1; HW = mid 2 (or mid 1) to high window; MW = between the middle "
+                   "windows. These follow from the background windows.")
+        st.subheader("H₂O region")
+        wat_kw = dict(lower_bck_water=pair("Lower background (cm⁻¹)", (2750, 3100), "h2_wl"),
+                      upper_bck_water=pair("Upper background (cm⁻¹)", (3750, 4100), "h2_wu"))
+        a, b = st.columns(2)
+        ss.setdefault("h2_npoly_w", 3)
+        wat_kw["N_poly_water"] = int(a.number_input("Polynomial degree", min_value=1, max_value=8,
+                                                    key="h2_npoly_w"))
+        wat_kw["fit_water"] = b.selectbox("Background", ["poly", "spline"], key="h2_fit_w",
+                                          format_func={"poly": "Polynomial", "spline": "Spline"}.get)
+        ex_wat = parse_ranges(st.text_input("Exclude ranges (cm⁻¹)", "", key="h2_ex_w"))
+    with right:
+        st.subheader("1. Check a spectrum")
+        ss.setdefault("h2_view", files[0])
+        if ss.h2_view not in files:
+            ss.h2_view = files[0]
+        a, b, c = st.columns([1, 6, 1])
+        i = files.index(ss.h2_view)
+        a.button("◀", key="h2_prev", disabled=i == 0, on_click=lambda: ss.update(h2_view=files[i - 1]))
+        b.selectbox("Spectrum", files, key="h2_view", label_visibility="collapsed")
+        c.button("▶", key="h2_next", disabled=i == len(files) - 1, on_click=lambda: ss.update(h2_view=files[i + 1]))
+        fname = ss.h2_view
+        try:
+            combo, figs, xy = _h2o_fit(path, fname, ft, sil_kw, fit_sil, ex_sil, wat_kw, ex_wat, plot=True)
+        except Exception as e:
+            st.error(f"Could not fit {fname}: {type(e).__name__}: {e}. Check the file type and that the spectrum "
+                     "covers both regions.")
+            combo, figs, xy = None, [], None
+        if combo is not None:
+            r = combo.iloc[0]
+            m = st.columns(3)
+            m[0].metric("H₂O / HW silicate", f"{r['Water_to_HW_ratio_Trapezoid']:.3f}")
+            m[1].metric("H₂O / total silicate", f"{r['Water_to_Total_Silicate_ratio_Trapezoid']:.3f}")
+            m[2].metric("HW / LW", f"{r['HW_to_LW_ratio_Trapezoid']:.3f}")
+            st.caption("Trapezoid-rule areas; Simpson's rule is in the table.")
+        if xy is not None:
+            with st.expander("Drag the background windows", expanded=True):
+                wins = {lab: (key, (ss[key + "_lo"], ss[key + "_hi"])) for lab, key, f in SIL_WINDOWS
+                        if not (f == "mid_range2_sil" and not use_m2)}
+                window_picker(xy, wins, "h2_pick_sil", x_range=(150, 1450))
+                window_picker(xy, {"Lower": ("h2_wl", (2750, 3100)), "Upper": ("h2_wu", (3750, 4100))},
+                              "h2_pick_w", x_range=(2300, 4300))
+        if figs:
+            show_figs(figs)
+        st.subheader("2. Fit and keep")
+        a, b = st.columns(2)
+        save_one = a.button(f"Keep this fit of {fname}", key="h2_keep", disabled=combo is None,
+                            help="Saves this spectrum's result with the current settings, so you can adjust each "
+                                 "spectrum separately, as in Example 4a.")
+        fit_all = b.button(f"Fit all {len(files)} spectra with these settings", type="primary", key="h2_all")
+        keep_own = st.checkbox("When fitting all, keep fits I saved one at a time", value=True, key="h2_keepown")
+    ss.setdefault("h2_res", {})
+    ss.setdefault("h2_own", set())
+    if save_one and combo is not None:
+        ss.h2_res[fname] = combo
+        ss.h2_own.add(fname)
+    if fit_all:
+        bad = []
+        with right:
+            bar = st.progress(0.0)
+            for k, f in enumerate(files):
+                bar.progress((k + 1) / len(files), text=f"{f} ({k + 1} of {len(files)})")
+                if keep_own and f in ss.h2_own:
+                    continue
+                try:
+                    ss.h2_res[f] = _h2o_fit(path, f, ft, sil_kw, fit_sil, ex_sil, wat_kw, ex_wat, plot=False)[0]
+                    ss.h2_own.discard(f)
+                except Exception as e:
+                    bad.append(f"{f} ({type(e).__name__})")
+            bar.empty()
+            if bad:
+                st.warning(f"Could not fit {len(bad)}: {', '.join(bad[:8])}{' ...' if len(bad) > 8 else ''}")
+    res = {f: d for f, d in ss.h2_res.items() if f in files}
+    if not res:
+        return
+    with right:
+        st.subheader(f"3. Results ({len(res)} of {len(files)} spectra)")
+        out = pd.concat(res.values(), ignore_index=True)
+        out.insert(1, "Fitted", ["one at a time" if f in ss.h2_own else "all together" for f in out["MI filename"]])
+        ycol = st.selectbox("Plot", ["Water_to_HW_ratio_Trapezoid", "Water_to_Total_Silicate_ratio_Trapezoid",
+                                     "HW_to_LW_ratio_Trapezoid"], key="h2_plot",
+                            format_func={"Water_to_HW_ratio_Trapezoid": "H₂O / HW silicate",
+                                         "Water_to_Total_Silicate_ratio_Trapezoid": "H₂O / total silicate",
+                                         "HW_to_LW_ratio_Trapezoid": "HW / LW"}.get)
+        st.altair_chart(alt.Chart(out).mark_point(filled=True, size=70, stroke="black", strokeWidth=0.5).encode(
+            x=alt.X("MI filename:N", title=None, sort=None, axis=alt.Axis(labelAngle=-45, labelLimit=160)),
+            y=alt.Y(f"{ycol}:Q", scale=alt.Scale(zero=False)),
+            color=alt.Color("Fitted:N", legend=alt.Legend(orient="top", title=None)),
+            tooltip=["MI filename", alt.Tooltip(f"{ycol}:Q", format=".4f")]).properties(height=300),
+            width="stretch")
+        st.dataframe(out, hide_index=True)
+        a, b = st.columns(2)
+        a.download_button("Download (Excel)", to_excel({"H2O_Silicate_areas": out}),
+                          file_name="H2O_Silicate_areas.xlsx", type="primary", key="h2_dl")
+        if b.button("Clear results", key="h2_clear"):
+            ss.h2_res, ss.h2_own = {}, set()
+            st.rerun()
+
+
 # %% ----------------------------------------------------------------
 # layout
 
-TOOL_SECTIONS = {"eos": "eos_page", "bub": "bub_page"}  # sidebar sections outside the fitting workflow
+TOOL_SECTIONS = {"eos": "eos_page", "bub": "bub_page", "relax": "relax_page", "h2o": "h2o_page"}  # sidebar sections outside the fitting workflow
 
 
 def _open_tool(tool):
@@ -3817,6 +6063,22 @@ with st.sidebar:
     st.radio("Vapour bubbles", list(BUB_PAGES), key="bub_page", on_change=_open_tool, args=("bub",),
              index=None, label_visibility="collapsed")
     st.divider()
+    st.title("FI re-equilibration")
+    st.caption("Stretching of CO₂ fluid inclusions in olivine (RelaxiFI)")
+    ss.setdefault("relax_page", None)
+    if ss.relax_page is not None and ss.relax_page not in RELAX_PAGES:
+        ss.relax_page = None
+    st.radio("FI re-equilibration", list(RELAX_PAGES), key="relax_page", on_change=_open_tool, args=("relax",),
+             index=None, label_visibility="collapsed")
+    st.divider()
+    st.title("H₂O in glasses")
+    st.caption("H₂O and silicate Raman peak areas")
+    ss.setdefault("h2o_page", None)
+    if ss.h2o_page is not None and ss.h2o_page not in H2O_PAGES:
+        ss.h2o_page = None
+    st.radio("H₂O in glasses", list(H2O_PAGES), key="h2o_page", on_change=_open_tool, args=("h2o",),
+             index=None, label_visibility="collapsed")
+    st.divider()
     st.markdown("[Documentation](https://diadfit.readthedocs.io) · [GitHub](https://github.com/PennyWieser/DiadFit)")
     st.caption(f"DiadFit v{pf.__version__}. Please cite DiadFit (reference in the documentation) and the densimeter "
                "you use. Your files stay in this session only and are deleted when it ends.")
@@ -3828,6 +6090,10 @@ if ss.get("tool") == "eos" and ss.get("eos_page"):
     page_eos(ss.eos_page)
 elif ss.get("tool") == "bub" and ss.get("bub_page"):
     page_bub(ss.bub_page)
+elif ss.get("tool") == "relax" and ss.get("relax_page"):
+    page_relax(ss.relax_page)
+elif ss.get("tool") == "h2o" and ss.get("h2o_page"):
+    page_h2o(ss.h2o_page)
 else:
     {STEPS[0]: page_data, STEPS[1]: page_neon, STEPS[2]: page_classify, STEPS[3]: page_fit,
      STEPS[4]: page_secondary, STEP_COMBINE: page_combine, QUICK: page_quick}[page]()
